@@ -41,3 +41,113 @@ export type ModelTestResult = {
   latency_ms: number | null;
   error: string | null;
 };
+
+export type StoneColor = "B" | "W";
+
+export type BoardSize = 9 | 13 | 19;
+
+export type PromptMode = "ascii_and_history" | "history_only";
+
+export type GameStatus = "playing" | "scoring" | "finished";
+
+export type GameStats = {
+  violation_count: number;
+  violations_by_type: Record<string, number>;
+  decision_count: number;
+  first_legal_rate: number | null;
+  avg_retries: number | null;
+  avg_latency_ms: number | null;
+};
+
+export type GameAttempt = {
+  id?: number;
+  ply: number;
+  attempt_index: number;
+  raw_content: string | null;
+  reasoning_content: string | null;
+  error_type: string | null;
+  error_detail: string | null;
+  is_valid?: boolean | null;
+  latency_ms?: number | null;
+};
+
+export type GameMove = {
+  id: number;
+  ply: number;
+  actor: "human" | "llm";
+  color: StoneColor;
+  coord: string;
+  captured: string[];
+  attempts?: GameAttempt[];
+};
+
+export type GameState = {
+  id: number;
+  model_config_id: number;
+  model_name: string;
+  board_size: BoardSize;
+  komi: number;
+  human_color: StoneColor;
+  prompt_mode: PromptMode;
+  status: GameStatus;
+  winner: "B" | "W" | "draw" | null;
+  termination: "score" | "resign_human" | "resign_llm" | "forfeit_illegal" | null;
+  black_score: number | null;
+  white_score: number | null;
+  dead_stones: string[];
+  stones: Array<{ coord: string; color: StoneColor }>;
+  to_move: "human" | "llm" | null;
+  moves: GameMove[];
+  pending_attempts: GameAttempt[];
+  stats: GameStats;
+};
+
+export type GameCreateInput = {
+  model_config_id: number;
+  board_size: BoardSize;
+  komi?: number | null;
+  human_color: StoneColor;
+  prompt_mode: PromptMode;
+};
+
+export type ScorePreview = {
+  black: number;
+  white: number;
+  winner: "B" | "W" | "draw";
+  points: Record<string, string>;
+  dead: string[];
+};
+
+export type AttemptStartData = {
+  ply: number;
+  attempt_index: number;
+};
+
+export type AttemptFailedData = {
+  ply: number;
+  attempt_index: number;
+  error_type: string | null;
+  error_detail: string | null;
+  raw_content: string | null;
+  reasoning_content: string | null;
+  latency_ms?: number | null;
+};
+
+export type MoveCommittedData = {
+  move: GameMove;
+  attempt: GameAttempt | null;
+  game_state: GameState;
+  stats: GameStats;
+};
+
+export type GameOverData = {
+  winner: "B" | "W" | "draw" | null;
+  termination: GameState["termination"];
+  game_state: GameState;
+  stats: GameStats;
+};
+
+export type ApiErrorData = {
+  message: string;
+  retryable?: boolean;
+};
