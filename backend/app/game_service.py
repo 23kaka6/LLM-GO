@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from app.database import connect
+from app.model_service import mask_api_key
 from app.stats import summarize_game
 from go_engine.board import BLACK, EMPTY, WHITE, Board, IllegalMove
 from go_engine.coordinates import classify_token, gtp_to_point, point_to_gtp
@@ -177,6 +178,19 @@ def _stones(board: Board) -> list[dict]:
     return stones
 
 
+def _public_snapshot(raw: str | None) -> str | None:
+    """Mask api_key for callers. The database column keeps the raw key."""
+    if raw is None:
+        return None
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        return raw
+    secret = data.pop("api_key", None)
+    if isinstance(secret, str):
+        data["api_key_masked"] = mask_api_key(secret)
+    return json.dumps(data, ensure_ascii=False)
+
+
 def _present_loaded(game_row, moves: list[dict], attempts: list[dict]) -> dict:
     active = _active(moves)
     next_ply = len(active) + 1
@@ -202,7 +216,7 @@ def _present_loaded(game_row, moves: list[dict], attempts: list[dict]) -> dict:
         "model_config_id": game_row["model_config_id"],
         "model_name": game_row["model_name"],
         "model_id_snapshot": game_row["model_id_snapshot"],
-        "model_config_snapshot_json": game_row["model_config_snapshot_json"],
+        "model_config_snapshot_json": _public_snapshot(game_row["model_config_snapshot_json"]),
         "board_size": game_row["board_size"],
         "komi": game_row["komi"],
         "human_color": game_row["human_color"],

@@ -95,6 +95,20 @@ async def all_attempts(db, game_id):
         await conn.close()
 
 
+async def _snapshot_column(db, game_id) -> str:
+    conn = await connect(db)
+    try:
+        row = await (
+            await conn.execute(
+                "SELECT model_config_snapshot_json FROM games WHERE id = ?",
+                (game_id,),
+            )
+        ).fetchone()
+        return row["model_config_snapshot_json"]
+    finally:
+        await conn.close()
+
+
 async def insert_move(db, game_id, ply, actor, color, coord):
     conn = await connect(db)
     try:
@@ -355,15 +369,21 @@ async def test_create_game_snapshots_raw_api_key_and_defaults_komi(tmp_path):
     assert game["komi"] == 5.5
     assert game["stats"]["violation_count"] == 0
     assert game["stats"]["decision_count"] == 0
+    assert API_KEY not in game["model_config_snapshot_json"]
     snapshot = json.loads(game["model_config_snapshot_json"])
-    assert snapshot["api_key"] == API_KEY
     assert snapshot["model_id"] == "deepseek-chat"
     assert snapshot["base_url"] == "http://127.0.0.1:8001/v1"
-    assert "api_key_masked" not in snapshot
+    assert snapshot.get("api_key") != API_KEY
+    stored = await _snapshot_column(db, game["id"])
+    assert json.loads(stored)["api_key"] == API_KEY
 
     await update_model(db, game["model_config_id"], api_key="sk-rotated-key-9999")
     again = await get_game(db, game["id"])
-    assert json.loads(again["model_config_snapshot_json"])["api_key"] == API_KEY
+    assert API_KEY not in json.dumps(again)
+    assert json.loads(await _snapshot_column(db, game["id"]))["api_key"] == API_KEY
+    listed = await list_games(db, **_list_kwargs())
+    assert listed["items"]
+    assert all(API_KEY not in item["model_config_snapshot_json"] for item in listed["items"])
 
     common = {
         "model_config_id": game["model_config_id"],
