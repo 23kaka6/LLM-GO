@@ -461,3 +461,67 @@ async def test_jsonl_reverted_generations_do_not_share_attempts(tmp_path):
     ]
     assert "GEN-2" not in json.dumps(lines[0]["attempts"])
     assert "GEN-1" not in json.dumps(lines[1]["attempts"])
+
+
+async def test_jsonl_undone_attempt_without_move_stays_its_own_row(tmp_path):
+    db = str(tmp_path / "arena.db")
+    await init_db(db)
+    model = await _model(db)
+    game = await _game(db, model["id"], human_color="W")
+    conn = await connect(db)
+    try:
+        await conn.execute(
+            """
+            INSERT INTO llm_attempts (
+                game_id, ply, attempt_index, prompt_messages_json, error_type,
+                is_valid, is_reverted, created_at
+            ) VALUES (?, 1, 0, ?, 'format_error', 0, 0, ?)
+            """,
+            (
+                game["id"],
+                json.dumps([{"role": "user", "content": "UNDONE"}], ensure_ascii=False),
+                "2026-11-25T00:00:00+00:00",
+            ),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+    from app.game_service import undo
+
+    await undo(db, game["id"])
+    await commit_move(
+        db,
+        game["id"],
+        actor="llm",
+        coord="D4",
+        attempts=[
+            {
+                **_legal("D4", 12),
+                "prompt_messages": [{"role": "user", "content": "KEPT"}],
+            }
+        ],
+    )
+
+    lines = _jsonl(await export_jsonl(db, game["id"]))
+    assert len(lines) == 2
+    undone = [line for line in lines if line["final_coord"] is None]
+    assert len(undone) == 1
+    assert undone[0]["is_reverted"] is True
+    assert undone[0]["succeeded"] is False
+    assert undone[0]["attempts"][0]["prompt_messages"] == [{"role": "user", "content": "UNDONE"}]
+    assert undone[0]["move_history_before"] == [{"color": "B", "coord": "D4"}]
+    played = [line for line in lines if line["final_coord"] == "D4"][0]
+    assert [attempt["prompt_messages"] for attempt in played["attempts"]] == [
+        [{"role": "user", "content": "KEPT"}]
+    ]
+    assert "UNDONE" not in json.dumps(played["attempts"])
+
+    await undo(db, game["id"])
+    lines = _jsonl(await export_jsonl(db, game["id"]))
+    assert len(lines) == 2
+    by_coord = {line["final_coord"]: line for line in lines}
+    assert "UNDONE" not in json.dumps(by_coord["D4"]["attempts"])
+    assert "KEPT" not in json.dumps(by_coord[None]["attempts"])
+    assert by_coord["D4"]["is_reverted"] is True
+    assert by_coord[None]["is_reverted"] is True
+    assert by_coord[None]["move_history_before"] == []

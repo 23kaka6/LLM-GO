@@ -1080,11 +1080,52 @@ def _unreverted_mainline(moves: list[dict]) -> list[dict]:
     return active
 
 
-def _attempts_for_move(move: dict, moves: list[dict], attempts: list[dict]) -> list[dict]:
-    """Attempts created for this ply generation, ordered by their own rows.
+def _attempt_stamp(attempt: dict) -> str:
+    return attempt.get("created_at") or ""
 
-    Move ids and attempt ids are separate sequences, so the window is the
-    created_at span between the previous model move at this ply and this one.
+
+def _generation_break(previous: dict, attempt: dict) -> bool:
+    """A later decision on the same ply starts again at attempt_index 0.
+
+    api_error keeps the same index inside one generation. Reverted attempts
+    that never became a move are a separate generation from the next streak.
+    """
+    prev_index = int(previous.get("attempt_index") or 0)
+    index = int(attempt.get("attempt_index") or 0)
+    if index > prev_index:
+        return False
+    if index == prev_index and previous.get("error_type") == "api_error":
+        return bool(previous.get("is_reverted")) != bool(attempt.get("is_reverted"))
+    return True
+
+
+def _generation_groups(attempts: list[dict]) -> list[list[dict]]:
+    ordered = sorted(
+        attempts,
+        key=lambda attempt: (
+            _attempt_stamp(attempt),
+            int(attempt.get("attempt_index") or 0),
+            attempt.get("id") or 0,
+        ),
+    )
+    groups: list[list[dict]] = []
+    current: list[dict] = []
+    for attempt in ordered:
+        if current and _generation_break(current[-1], attempt):
+            groups.append(current)
+            current = []
+        current.append(attempt)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _attempts_for_move(move: dict, moves: list[dict], attempts: list[dict]) -> list[dict]:
+    """Attempts recorded for this move's generation.
+
+    The window stops at the previous model move on this ply. Inside that
+    window, a reverted streak that ended with no move is its own generation
+    and is not copied onto this move. Attempt ids are never compared to move ids.
     """
     siblings = sorted(
         (
@@ -1100,17 +1141,20 @@ def _attempts_for_move(move: dict, moves: list[dict], attempts: list[dict]) -> l
             break
         prev_stamp = sibling.get("created_at") or ""
     move_stamp = move.get("created_at") or ""
-    matched = []
+    window = []
     for attempt in attempts:
         if attempt.get("ply") != move["ply"]:
             continue
-        stamp = attempt.get("created_at") or ""
+        stamp = _attempt_stamp(attempt)
         if prev_stamp is not None and stamp <= prev_stamp:
             continue
         if stamp > move_stamp:
             continue
-        matched.append(attempt)
-    return matched
+        window.append(attempt)
+    for group in _generation_groups(window):
+        if any(_attempt_stamp(attempt) == move_stamp for attempt in group):
+            return group
+    return []
 
 
 def _jsonl_record(game, ply: int, prefix: list[dict], move: dict | None, attempts: list[dict]) -> dict:
@@ -1154,17 +1198,18 @@ def _jsonl_records(game, moves: list[dict], attempts: list[dict]) -> list[dict]:
         consumed.update(attempt["id"] for attempt in matched)
         prefix = _mainline_before(moves, move["ply"], move["id"])
         record = _jsonl_record(game, move["ply"], prefix, move, matched)
-        records.append((move["ply"], 0, move.get("created_at") or "", move["id"], record))
-    leftover: dict[tuple[int, bool], list[dict]] = {}
+        records.append((move["ply"], move.get("created_at") or "", 0, move["id"], record))
+    leftover: dict[int, list[dict]] = {}
     for attempt in attempts:
         if attempt["id"] in consumed:
             continue
-        leftover.setdefault((attempt["ply"], bool(attempt["is_reverted"])), []).append(attempt)
+        leftover.setdefault(attempt["ply"], []).append(attempt)
     mainline = _unreverted_mainline(moves)
-    for (ply, _reverted), group in leftover.items():
-        record = _jsonl_record(game, ply, mainline, None, group)
-        stamp = min(attempt.get("created_at") or "" for attempt in group)
-        records.append((ply, 1, stamp, 0, record))
+    for ply, pending in leftover.items():
+        for seq, group in enumerate(_generation_groups(pending)):
+            record = _jsonl_record(game, ply, mainline, None, group)
+            stamp = min(_attempt_stamp(attempt) for attempt in group)
+            records.append((ply, stamp, 1, seq, record))
     records.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
     return [record for _, _, _, _, record in records]
 
