@@ -74,6 +74,7 @@ export default function DashboardPage() {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setRows([]);
     try {
       const data = await api.dashboard.list({
         board_size: boardSize ? (Number(boardSize) as 9 | 13 | 19) : undefined,
@@ -195,7 +196,7 @@ export default function DashboardPage() {
         <p className="text-sm text-gray-600 dark:text-gray-400">加载中…</p>
       ) : null}
 
-      {!loading && !hasGames ? (
+      {!loading && !error && !hasGames ? (
         <p className="rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-6 text-sm text-gray-600 dark:text-gray-400">
           当前筛选条件下没有对局数据。请调整路数、提示模式，或取消「仅完赛对局」后再查看。
         </p>
