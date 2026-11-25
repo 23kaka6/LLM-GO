@@ -2,6 +2,8 @@ import type {
   ApiErrorData,
   AttemptFailedData,
   AttemptStartData,
+  DashboardParams,
+  DashboardRow,
   GameCreateInput,
   GameListParams,
   GameListResponse,
@@ -195,6 +197,17 @@ export function gameExportUrl(gameId: number, format: "sgf" | "jsonl"): string {
 }
 
 export const api = {
+  dashboard: {
+    list: (params: DashboardParams = {}) =>
+      request<DashboardRow[]>(
+        `/dashboard${searchParams({
+          board_size: params.board_size,
+          prompt_mode: params.prompt_mode || undefined,
+          include_undo: params.include_undo,
+          finished_only: params.finished_only,
+        })}`,
+      ),
+  },
   models: {
     list: () => request<ModelConfig[]>("/models"),
     create: (body: ModelCreateInput) =>

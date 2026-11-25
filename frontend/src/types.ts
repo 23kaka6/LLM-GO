@@ -72,6 +72,31 @@ export type GameAttempt = {
   prompt_messages?: Array<{ role: string; content: string }> | null;
 };
 
+export type DashboardRow = {
+  model_config_id: number;
+  model_id_snapshot: string | null;
+  model_name: string | null;
+  game_count: number;
+  finished_count: number;
+  wins: number;
+  losses: number;
+  forfeit_illegal: number;
+  win_rate: number | null;
+  decision_count: number;
+  first_legal_rate: number | null;
+  violation_count: number;
+  violations_by_type: Record<string, number>;
+  avg_retries: number | null;
+  avg_latency_ms: number | null;
+};
+
+export type DashboardParams = {
+  board_size?: BoardSize;
+  prompt_mode?: PromptMode | "";
+  include_undo?: boolean;
+  finished_only?: boolean;
+};
+
 export type GameListParams = {
   model_id?: number;
   board_size?: number;
