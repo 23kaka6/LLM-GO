@@ -69,6 +69,22 @@ export type GameAttempt = {
   error_detail: string | null;
   is_valid?: boolean | null;
   latency_ms?: number | null;
+  prompt_messages?: Array<{ role: string; content: string }> | null;
+};
+
+export type GameListParams = {
+  model_id?: number;
+  board_size?: number;
+  prompt_mode?: PromptMode | "";
+  termination?: GameState["termination"] | "";
+  include_undo?: boolean;
+  limit?: number;
+  offset?: number;
+};
+
+export type GameListResponse = {
+  items: GameState[];
+  total: number;
 };
 
 export type GameMove = {
@@ -85,6 +101,9 @@ export type GameState = {
   id: number;
   model_config_id: number;
   model_name: string;
+  has_undo?: boolean;
+  created_at?: string;
+  finished_at?: string | null;
   board_size: BoardSize;
   komi: number;
   human_color: StoneColor;

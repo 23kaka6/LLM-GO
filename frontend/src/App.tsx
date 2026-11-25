@@ -4,6 +4,8 @@ import { BrowserRouter, Link, Route, Routes, useNavigate } from "react-router-do
 import NewGameModal from "./components/NewGameModal";
 import ModelsPage from "./pages/ModelsPage";
 import ArenaPage from "./pages/ArenaPage";
+import HistoryPage from "./pages/HistoryPage";
+import ReplayPage from "./pages/ReplayPage";
 
 function HomePage() {
   const [open, setOpen] = useState(false);
@@ -28,6 +30,12 @@ function HomePage() {
         >
           模型配置
         </Link>
+        <Link
+          to="/history"
+          className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-bg)] px-4 py-2 text-sm font-medium text-[var(--text-h)]"
+        >
+          对局历史
+        </Link>
       </div>
       <NewGameModal
         open={open}
@@ -48,6 +56,8 @@ function App() {
         <Route path="/" element={<HomePage />} />
         <Route path="/models" element={<ModelsPage />} />
         <Route path="/play/:id" element={<ArenaPage />} />
+        <Route path="/history" element={<HistoryPage />} />
+        <Route path="/replay/:id" element={<ReplayPage />} />
       </Routes>
     </BrowserRouter>
   );

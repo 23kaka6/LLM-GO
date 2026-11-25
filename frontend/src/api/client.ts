@@ -3,6 +3,8 @@ import type {
   AttemptFailedData,
   AttemptStartData,
   GameCreateInput,
+  GameListParams,
+  GameListResponse,
   GameOverData,
   GameState,
   ModelConfig,
@@ -178,6 +180,20 @@ export function buildModelUpdateBody(input: ModelUpdateInput): Record<string, un
   return body;
 }
 
+function searchParams(input: Record<string, string | number | boolean | undefined>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(input)) {
+    if (value === undefined || value === "") continue;
+    params.set(key, String(value));
+  }
+  const query = params.toString();
+  return query ? `?${query}` : "";
+}
+
+export function gameExportUrl(gameId: number, format: "sgf" | "jsonl"): string {
+  return `${API}/games/${gameId}/export?format=${format}`;
+}
+
 export const api = {
   models: {
     list: () => request<ModelConfig[]>("/models"),
@@ -198,6 +214,18 @@ export const api = {
       request<ModelTestResult>(`/models/${id}/test`, { method: "POST" }),
   },
   games: {
+    list: (params: GameListParams = {}) =>
+      request<GameListResponse>(
+        `/games${searchParams({
+          model_id: params.model_id,
+          board_size: params.board_size,
+          prompt_mode: params.prompt_mode || undefined,
+          termination: params.termination || undefined,
+          include_undo: params.include_undo,
+          limit: params.limit,
+          offset: params.offset,
+        })}`,
+      ),
     create: (body: GameCreateInput) => request<GameState>("/games", jsonBody(body)),
     get: (id: number) => request<GameState>(`/games/${id}`),
     humanMove: (id: number, coord: string) =>
