@@ -12,7 +12,7 @@ from app.game_service import (
     resign,
 )
 from app.model_service import create_model, update_model
-from go_engine.board import BLACK, Board
+from go_engine.board import BLACK, WHITE, Board
 from go_engine.coordinates import gtp_to_point
 
 API_KEY = "sk-test-12345678"
@@ -359,3 +359,105 @@ async def test_export_jsonl_keeps_attempts_and_position_before_decision(tmp_path
     state = await get_game(db, game["id"])
     assert current["game_winner"] == state["winner"]
     assert current["game_termination"] == state["termination"]
+
+
+def _ascii_stones(size, stones):
+    board = Board(size)
+    last = None
+    for coord, color in stones:
+        point = gtp_to_point(coord, size)
+        board.grid[point[0]][point[1]] = color
+        last = point
+    return board.to_ascii(last)
+
+
+def _jsonl(raw):
+    return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+
+async def test_jsonl_decision_without_move_uses_unreverted_mainline(tmp_path):
+    db = str(tmp_path / "arena.db")
+    await init_db(db)
+    model = await _model(db)
+
+    pending = await _game(db, model["id"], human_color="B")
+    await human_move(db, pending["id"], "D4")
+    await _insert_attempt(db, pending["id"], 2, 0, "occupied", latency_ms=40)
+    pending_lines = _jsonl(await export_jsonl(db, pending["id"]))
+    assert len(pending_lines) == 1
+    assert pending_lines[0]["final_coord"] is None
+    assert pending_lines[0]["succeeded"] is False
+    assert pending_lines[0]["is_reverted"] is False
+    assert pending_lines[0]["color"] == "W"
+    assert pending_lines[0]["move_history_before"] == [{"color": "B", "coord": "D4"}]
+    assert pending_lines[0]["board_ascii_before"] == _ascii_with(19, "D4")
+
+    forfeited = await _game(db, model["id"], human_color="W")
+    await commit_move(db, forfeited["id"], actor="llm", coord="D4", attempts=[_legal("D4", 15)])
+    await human_move(db, forfeited["id"], "Q16")
+    for index in range(4):
+        await _insert_attempt(db, forfeited["id"], 3, index, "format_error")
+    await _finish(db, forfeited["id"], winner="W", termination="forfeit_illegal")
+    lines = _jsonl(await export_jsonl(db, forfeited["id"]))
+    forfeit_line = [line for line in lines if line["final_coord"] is None][0]
+    assert forfeit_line["ply"] == 3
+    assert forfeit_line["color"] == "B"
+    assert forfeit_line["is_reverted"] is False
+    assert forfeit_line["succeeded"] is False
+    assert forfeit_line["game_termination"] == "forfeit_illegal"
+    assert forfeit_line["move_history_before"] == [
+        {"color": "B", "coord": "D4"},
+        {"color": "W", "coord": "Q16"},
+    ]
+    assert forfeit_line["board_ascii_before"] == _ascii_stones(
+        19, [("D4", BLACK), ("Q16", WHITE)]
+    )
+    assert len(forfeit_line["attempts"]) == 4
+
+
+async def test_jsonl_reverted_generations_do_not_share_attempts(tmp_path):
+    db = str(tmp_path / "arena.db")
+    await init_db(db)
+    model = await _model(db)
+    game = await _game(db, model["id"], human_color="W")
+    from app.game_service import undo
+
+    await commit_move(
+        db,
+        game["id"],
+        actor="llm",
+        coord="D4",
+        attempts=[
+            {
+                **_legal("D4", 10),
+                "prompt_messages": [{"role": "user", "content": "GEN-1"}],
+            }
+        ],
+    )
+    await undo(db, game["id"])
+    await commit_move(
+        db,
+        game["id"],
+        actor="llm",
+        coord="C6",
+        attempts=[
+            {
+                **_legal("C6", 11),
+                "prompt_messages": [{"role": "user", "content": "GEN-2"}],
+            }
+        ],
+    )
+    await undo(db, game["id"])
+
+    lines = _jsonl(await export_jsonl(db, game["id"]))
+    assert [line["final_coord"] for line in lines] == ["D4", "C6"]
+    assert [line["ply"] for line in lines] == [1, 1]
+    assert all(line["is_reverted"] for line in lines)
+    assert [attempt["prompt_messages"] for attempt in lines[0]["attempts"]] == [
+        [{"role": "user", "content": "GEN-1"}]
+    ]
+    assert [attempt["prompt_messages"] for attempt in lines[1]["attempts"]] == [
+        [{"role": "user", "content": "GEN-2"}]
+    ]
+    assert "GEN-2" not in json.dumps(lines[0]["attempts"])
+    assert "GEN-1" not in json.dumps(lines[1]["attempts"])

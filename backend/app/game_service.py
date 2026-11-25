@@ -1074,8 +1074,46 @@ def _export_attempt(attempt: dict) -> dict:
     }
 
 
-def _jsonl_record(game, moves: list[dict], ply: int, anchor_id: int, move: dict | None, attempts: list[dict]) -> dict:
-    prefix = _mainline_before(moves, ply, anchor_id)
+def _unreverted_mainline(moves: list[dict]) -> list[dict]:
+    active = [move for move in moves if not move["is_reverted"]]
+    active.sort(key=lambda move: (move["ply"], move["id"]))
+    return active
+
+
+def _attempts_for_move(move: dict, moves: list[dict], attempts: list[dict]) -> list[dict]:
+    """Attempts created for this ply generation, ordered by their own rows.
+
+    Move ids and attempt ids are separate sequences, so the window is the
+    created_at span between the previous model move at this ply and this one.
+    """
+    siblings = sorted(
+        (
+            other
+            for other in moves
+            if other["actor"] == "llm" and other["ply"] == move["ply"]
+        ),
+        key=lambda other: (other.get("created_at") or "", other["id"]),
+    )
+    prev_stamp = None
+    for sibling in siblings:
+        if sibling["id"] == move["id"]:
+            break
+        prev_stamp = sibling.get("created_at") or ""
+    move_stamp = move.get("created_at") or ""
+    matched = []
+    for attempt in attempts:
+        if attempt.get("ply") != move["ply"]:
+            continue
+        stamp = attempt.get("created_at") or ""
+        if prev_stamp is not None and stamp <= prev_stamp:
+            continue
+        if stamp > move_stamp:
+            continue
+        matched.append(attempt)
+    return matched
+
+
+def _jsonl_record(game, ply: int, prefix: list[dict], move: dict | None, attempts: list[dict]) -> dict:
     if move is None:
         color = "B" if len(prefix) % 2 == 0 else "W"
         final_coord = None
@@ -1109,25 +1147,26 @@ def _jsonl_record(game, moves: list[dict], ply: int, anchor_id: int, move: dict 
 def _jsonl_records(game, moves: list[dict], attempts: list[dict]) -> list[dict]:
     records = []
     consumed: set[int] = set()
-    llm_moves = [move for move in moves if move["actor"] == "llm"]
-    for move in llm_moves:
-        matched = [
-            attempt
-            for attempt in attempts
-            if attempt["ply"] == move["ply"] and attempt["is_reverted"] == move["is_reverted"]
-        ]
+    for move in moves:
+        if move["actor"] != "llm":
+            continue
+        matched = _attempts_for_move(move, moves, attempts)
         consumed.update(attempt["id"] for attempt in matched)
-        records.append((move["ply"], move["id"], _jsonl_record(game, moves, move["ply"], move["id"], move, matched)))
+        prefix = _mainline_before(moves, move["ply"], move["id"])
+        record = _jsonl_record(game, move["ply"], prefix, move, matched)
+        records.append((move["ply"], 0, move.get("created_at") or "", move["id"], record))
     leftover: dict[tuple[int, bool], list[dict]] = {}
     for attempt in attempts:
         if attempt["id"] in consumed:
             continue
-        leftover.setdefault((attempt["ply"], attempt["is_reverted"]), []).append(attempt)
+        leftover.setdefault((attempt["ply"], bool(attempt["is_reverted"])), []).append(attempt)
+    mainline = _unreverted_mainline(moves)
     for (ply, _reverted), group in leftover.items():
-        anchor = min(attempt["id"] for attempt in group)
-        records.append((ply, anchor, _jsonl_record(game, moves, ply, anchor, None, group)))
-    records.sort(key=lambda item: (item[0], item[1]))
-    return [record for _, _, record in records]
+        record = _jsonl_record(game, ply, mainline, None, group)
+        stamp = min(attempt.get("created_at") or "" for attempt in group)
+        records.append((ply, 1, stamp, 0, record))
+    records.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [record for _, _, _, _, record in records]
 
 
 def _dashboard_row(model_config_id: int, model_id_snapshot: str | None, items: list[tuple]) -> dict:
