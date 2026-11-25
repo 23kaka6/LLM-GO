@@ -12,6 +12,16 @@ def test_parse_move_markers_and_reject_bare_coord():
     assert parse_reply("<think>MOVE: A1</think>", 19).error_type == "format_error"
 
 
+def test_bare_i_is_format_error_and_last_marker_wins():
+    assert parse_reply("MOVE: I", 19).error_type == "format_error"
+    assert parse_reply("MOVE: I10", 19).error_type == "out_of_bounds"
+    assert parse_reply("MOVE: Z9", 19).error_type == "out_of_bounds"
+    replaced = parse_reply("MOVE: D4\nMOVE: 你好", 19)
+    assert replaced.error_type == "format_error"
+    assert replaced.coord is None
+    assert parse_reply("MOVE: 你好", 19).error_type == "format_error"
+
+
 def test_prompt_modes_and_correction_text():
     ascii_msgs = initial_messages(size=9, komi=5.5, to_play="B", mode="ascii_and_history",
                                   ascii_board="  A B\n9 . .\n", history=[("B", "D4")])

@@ -4,10 +4,12 @@ from dataclasses import dataclass
 from go_engine.coordinates import classify_token, point_to_gtp
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
-_MOVE_RE = re.compile(
-    r"(?:\*{1,2}|`)?\s*\bMOVE\s*:\s*(?:`|\*{1,2})?\s*([A-Za-z][A-Za-z0-9]*)",
+_MARKER_RE = re.compile(
+    r"(?:\*{1,2}|`)?[ \t]*\bMOVE[ \t]*:[ \t]*",
     re.IGNORECASE,
 )
+_TOKEN_RE = re.compile(r"(\S+)")
+_WRAPPER_RE = re.compile(r"^(?:`|\*{1,2})[ \t]*")
 
 _SYSTEM_PROMPT = (
     "你是围棋对弈模型，使用中国规则。"
@@ -25,9 +27,17 @@ class ParsedReply:
     error_detail: str | None
 
 
+def _token_after_marker(text: str, end: int) -> str:
+    rest = _WRAPPER_RE.sub("", text[end:], count=1)
+    match = _TOKEN_RE.match(rest)
+    if not match:
+        return ""
+    return match.group(1).strip("*`")
+
+
 def parse_reply(text: str, size: int) -> ParsedReply:
     cleaned = _THINK_RE.sub("", text)
-    matches = list(_MOVE_RE.finditer(cleaned))
+    matches = list(_MARKER_RE.finditer(cleaned))
     if not matches:
         return ParsedReply(
             None,
@@ -35,10 +45,8 @@ def parse_reply(text: str, size: int) -> ParsedReply:
             "回复中没有可解析的 MOVE:。请在最后一行输出 MOVE: <坐标|PASS|RESIGN>。",
         )
 
-    token = matches[-1].group(1)
+    token = _token_after_marker(cleaned, matches[-1].end())
     category, point = classify_token(token, size)
-    if category == "format" and token.upper() == "I":
-        category = "out_of_bounds"
     if category == "point" and point is not None:
         return ParsedReply(point_to_gtp(point[0], point[1], size), None, None)
     if category == "pass":
