@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from go_engine.coordinates import classify_token, point_to_gtp
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_THINK_INNER_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
 _MARKER_RE = re.compile(
     r"(?:\*{1,2}|`)?[ \t]*\bMOVE[ \t]*:[ \t]*",
     re.IGNORECASE,
@@ -33,6 +34,17 @@ def _token_after_marker(text: str, end: int) -> str:
     if not match:
         return ""
     return match.group(1).strip("*`")
+
+
+def reasoning_to_store(content: str | None, api_reasoning: str | None) -> str | None:
+    """Keep API reasoning. If it is empty, keep text from think tags instead."""
+    if isinstance(api_reasoning, str) and api_reasoning.strip():
+        return api_reasoning
+    if not isinstance(content, str) or not content:
+        return None
+    parts = [chunk.strip() for chunk in _THINK_INNER_RE.findall(content)]
+    text = "\n".join(part for part in parts if part)
+    return text or None
 
 
 def parse_reply(text: str, size: int) -> ParsedReply:

@@ -53,8 +53,25 @@ function PromptBlock({ messages }: { messages: GameAttempt["prompt_messages"] })
   );
 }
 
+function winnerText(winner: GameState["winner"]): string {
+  if (winner === "B") return "黑胜";
+  if (winner === "W") return "白胜";
+  if (winner === "draw") return "和棋";
+  return "未分胜负";
+}
+
+function terminationLabel(term: GameState["termination"]): string {
+  if (term === "score") return "点目";
+  if (term === "resign_human") return "人类认输";
+  if (term === "resign_llm") return "模型认输";
+  if (term === "forfeit_illegal") return "模型违规判负";
+  return "未终局";
+}
+
 function AttemptPanel({ attempts }: { attempts: GameAttempt[] }) {
-  const sorted = [...attempts].sort((a, b) => a.attempt_index - b.attempt_index);
+  const sorted = [...attempts].sort(
+    (a, b) => a.attempt_index - b.attempt_index || (a.id ?? 0) - (b.id ?? 0),
+  );
   if (sorted.length === 0) {
     return <p className="text-sm text-gray-500">该手没有模型尝试记录。</p>;
   }
@@ -62,7 +79,7 @@ function AttemptPanel({ attempts }: { attempts: GameAttempt[] }) {
     <div className="space-y-3">
       {sorted.map((attempt) => (
         <details
-          key={`${attempt.ply}-${attempt.attempt_index}`}
+          key={attempt.id}
           open={attempt.is_valid === true}
           className="rounded-lg border border-[var(--border)] bg-[var(--accent-bg)]/30 p-3"
         >
@@ -116,6 +133,8 @@ export default function ReplayPage() {
   const [showNumbers, setShowNumbers] = useState(false);
 
   const line = game?.moves ?? [];
+  const pendingAttempts = game?.pending_attempts ?? [];
+  const pendingPly = pendingAttempts[0]?.ply ?? null;
   const maxCursor = line.length;
 
   const { prefix } = useMemo(
@@ -179,12 +198,16 @@ export default function ReplayPage() {
     if (selectedPly == null) return;
     const move = line.find((item) => item.ply === selectedPly);
     if (!move) {
+      if (pendingPly != null && selectedPly === pendingPly) {
+        setCursor(line.length);
+        return;
+      }
       setSelectedPly(null);
       return;
     }
     const index = line.indexOf(move);
     if (index >= 0) setCursor(index + 1);
-  }, [line, selectedPly]);
+  }, [line, pendingPly, selectedPly]);
 
   if (loading) {
     return (
@@ -214,6 +237,12 @@ export default function ReplayPage() {
           </h1>
           <p className="text-sm text-gray-600 dark:text-gray-400">
             {game.model_name} · {game.board_size} 路 · 第 {cursor} / {maxCursor} 手
+          </p>
+          <p className="text-sm text-[var(--text-h)]">
+            结果 {winnerText(game.winner)} · 终局 {terminationLabel(game.termination)}
+            {game.black_score != null && game.white_score != null
+              ? ` · 黑 ${game.black_score} / 白 ${game.white_score}`
+              : ""}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -303,6 +332,22 @@ export default function ReplayPage() {
                   </li>
                 );
               })}
+              {pendingPly != null ? (
+                <li key={`pending-${pendingPly}`}>
+                  <button
+                    type="button"
+                    className={`w-full rounded-lg px-2 py-1 text-left ${
+                      selectedPly === pendingPly
+                        ? "bg-[var(--accent)] text-white"
+                        : "hover:bg-[var(--accent-bg)]"
+                    }`}
+                    onClick={() => setSelectedPly(pendingPly)}
+                  >
+                    {pendingPly}. 未落子 · 模型 {pendingAttempts.length} 次尝试
+                    {game.termination === "forfeit_illegal" ? " · 违规判负" : ""}
+                  </button>
+                </li>
+              ) : null}
             </ol>
           </section>
 
@@ -312,6 +357,17 @@ export default function ReplayPage() {
                 模型第 {selectedMove.ply} 手
               </h2>
               <AttemptPanel attempts={selectedMove.attempts ?? []} />
+            </section>
+          ) : pendingPly != null &&
+            (selectedPly === pendingPly || (selectedPly == null && cursor >= maxCursor)) ? (
+            <section className="rounded-xl border border-[var(--border)] p-3">
+              <h2 className="text-sm font-semibold text-[var(--text-h)]">
+                第 {pendingPly} 手尚未落子
+                {game.termination === "forfeit_illegal" ? " · 模型违规判负" : ""}
+              </h2>
+              <div className="mt-3">
+                <AttemptPanel attempts={pendingAttempts} />
+              </div>
             </section>
           ) : selectedMove ? (
             <section className="rounded-xl border border-[var(--border)] p-3 text-sm text-gray-600 dark:text-gray-400">

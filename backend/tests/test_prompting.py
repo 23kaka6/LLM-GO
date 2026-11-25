@@ -1,4 +1,9 @@
-from go_engine.prompting import append_correction, initial_messages, parse_reply
+from go_engine.prompting import (
+    append_correction,
+    initial_messages,
+    parse_reply,
+    reasoning_to_store,
+)
 
 
 def test_parse_move_markers_and_reject_bare_coord():
@@ -9,6 +14,18 @@ def test_parse_move_markers_and_reject_bare_coord():
     assert parse_reply("MOVE: I10", 19).error_type == "out_of_bounds"
     think = parse_reply("<think>MOVE: A1</think>\n最后\nMOVE: D4", 19)
     assert think.coord == "D4"
+    assert parse_reply("<think>MOVE: A1</think>", 19).error_type == "format_error"
+
+
+def test_empty_api_reasoning_stores_think_text_without_parsing_its_move():
+    content = "<think>MOVE: A1\n先占角</think>\n最后\nMOVE: D4"
+    assert reasoning_to_store(content, None) == "MOVE: A1\n先占角"
+    assert reasoning_to_store(content, "") == "MOVE: A1\n先占角"
+    assert reasoning_to_store(content, "   ") == "MOVE: A1\n先占角"
+    assert reasoning_to_store(content, "API 已给出推理") == "API 已给出推理"
+    assert reasoning_to_store("MOVE: D4", None) is None
+    parsed = parse_reply(content, 19)
+    assert parsed.coord == "D4"
     assert parse_reply("<think>MOVE: A1</think>", 19).error_type == "format_error"
 
 

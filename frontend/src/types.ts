@@ -80,6 +80,7 @@ export type DashboardRow = {
   finished_count: number;
   wins: number;
   losses: number;
+  draws: number;
   forfeit_illegal: number;
   win_rate: number | null;
   decision_count: number;

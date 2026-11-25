@@ -144,6 +144,29 @@ async def test_third_retry_forfeits_and_keeps_earlier_errors(tmp_path):
     assert state["moves"] == []
 
 
+async def test_think_tag_is_stored_when_api_reasoning_is_empty(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    llm = ScriptedLLM(
+        [
+            reply("<think>MOVE: A1\n先占角</think>\n没有坐标", reasoning=None),
+            reply("<think>MOVE: A1</think>\nMOVE: D4", reasoning="API 已给出推理"),
+        ]
+    )
+    events = [event async for event in run_ai_move(db, game["id"], llm, lambda: False)]
+    assert events[1]["event"] == "attempt_failed"
+    assert events[1]["data"]["reasoning_content"] == "MOVE: A1\n先占角"
+    assert events[1]["data"]["error_type"] == "format_error"
+    state = await get_game(db, game["id"])
+    attempts = state["moves"][0]["attempts"]
+    failed = next(attempt for attempt in attempts if attempt["error_type"] == "format_error")
+    legal = next(attempt for attempt in attempts if attempt["is_valid"])
+    assert failed["reasoning_content"] == "MOVE: A1\n先占角"
+    assert failed["parsed_coord"] is None
+    assert legal["reasoning_content"] == "API 已给出推理"
+    assert legal["parsed_coord"] == "D4"
+    assert state["moves"][0]["coord"] == "D4"
+
+
 async def test_api_error_does_not_consume_retry_slot(tmp_path):
     db, game = await start_game(tmp_path, human_color="W")
     first = ScriptedLLM([reply("MOVE: Z9"), LLMError("timeout")])

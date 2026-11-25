@@ -10,7 +10,7 @@ from app.model_service import mask_api_key
 from app.stats import RULE_ERROR_TYPES, measure_game, summarize_game
 from go_engine.board import BLACK, EMPTY, WHITE, Board, IllegalMove
 from go_engine.coordinates import classify_token, gtp_to_point, point_to_gtp
-from go_engine.prompting import append_correction, initial_messages, parse_reply
+from go_engine.prompting import append_correction, initial_messages, parse_reply, reasoning_to_store
 from go_engine.sgf import moves_to_sgf
 
 _DEFAULT_KOMI = {9: 5.5, 13: 7.5, 19: 7.5}
@@ -825,7 +825,7 @@ def _attempt_payload(attempt_index: int, messages: list[dict], *, result=None, o
         "attempt_index": attempt_index,
         "prompt_messages": messages,
         "raw_content": result.content,
-        "reasoning_content": result.reasoning,
+        "reasoning_content": reasoning_to_store(result.content, result.reasoning),
         "finish_reason": result.finish_reason,
         "parsed_coord": None if outcome is None else outcome["parsed_coord"],
         "is_valid": legal,
@@ -980,7 +980,7 @@ async def run_ai_move(
                     "error_type": outcome["error_type"],
                     "error_detail": outcome["error_detail"],
                     "raw_content": result.content,
-                    "reasoning_content": result.reasoning,
+                    "reasoning_content": attempt["reasoning_content"],
                     "latency_ms": result.latency_ms,
                 },
             }
@@ -1235,6 +1235,7 @@ def _dashboard_row(model_config_id: int, model_id_snapshot: str | None, items: l
     finished_count = 0
     wins = 0
     losses = 0
+    draws = 0
     forfeit_illegal = 0
     latest_name = None
     latest_id = -1
@@ -1253,10 +1254,12 @@ def _dashboard_row(model_config_id: int, model_id_snapshot: str | None, items: l
         if game["status"] != "finished":
             continue
         finished_count += 1
-        forfeited = game["termination"] == "forfeit_illegal"
-        if forfeited:
+        if game["termination"] == "forfeit_illegal":
             forfeit_illegal += 1
-        if not forfeited and game["winner"] == _model_color(game["human_color"]):
+            losses += 1
+        elif game["winner"] == "draw":
+            draws += 1
+        elif game["winner"] == _model_color(game["human_color"]):
             wins += 1
         else:
             losses += 1
@@ -1268,6 +1271,7 @@ def _dashboard_row(model_config_id: int, model_id_snapshot: str | None, items: l
         "finished_count": finished_count,
         "wins": wins,
         "losses": losses,
+        "draws": draws,
         "forfeit_illegal": forfeit_illegal,
         "win_rate": wins / finished_count if finished_count else None,
         "decision_count": decision_count,

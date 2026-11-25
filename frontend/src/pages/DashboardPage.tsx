@@ -211,7 +211,8 @@ export default function DashboardPage() {
                 <tr>
                   <th className="px-3 py-2 font-medium">模型</th>
                   <th className="px-3 py-2 font-medium">对局数</th>
-                  <th className="px-3 py-2 font-medium">胜 / 负</th>
+                  <th className="px-3 py-2 font-medium">胜 / 负 / 和</th>
+                  <th className="px-3 py-2 font-medium">违规判负</th>
                   <th className="px-3 py-2 font-medium">
                     <button
                       type="button"
@@ -259,8 +260,9 @@ export default function DashboardPage() {
                     <td className="px-3 py-2">{modelLabel(row)}</td>
                     <td className="px-3 py-2">{row.game_count}</td>
                     <td className="px-3 py-2">
-                      {row.wins} / {row.losses}
+                      {row.wins} / {row.losses} / {row.draws}
                     </td>
+                    <td className="px-3 py-2">{row.forfeit_illegal}</td>
                     <td className="px-3 py-2">{pct(row.win_rate)}</td>
                     <td className="px-3 py-2">{pct(row.first_legal_rate)}</td>
                     <td className="px-3 py-2">{row.violation_count}</td>

@@ -193,6 +193,37 @@ async def test_dashboard_micro_averages_settled_hands(tmp_path):
     assert open_row["avg_latency_ms"] == 250 / 3
 
 
+async def test_dashboard_draw_is_not_counted_as_loss(tmp_path):
+    db = str(tmp_path / "arena.db")
+    await init_db(db)
+    model = await _model(db)
+    config_id = model["id"]
+
+    drawn = await _game(db, config_id, human_color="W")
+    await _finish(
+        db,
+        drawn["id"],
+        winner="draw",
+        termination="score",
+        black_score=7.5,
+        white_score=7.5,
+    )
+
+    forfeited = await _game(db, config_id, human_color="W")
+    await _finish(db, forfeited["id"], winner="W", termination="forfeit_illegal")
+
+    won = await _game(db, config_id, human_color="W")
+    await _finish(db, won["id"], winner="B", termination="resign_human")
+
+    row = _row(await dashboard(db), config_id, "deepseek-chat")
+    assert row["finished_count"] == 3
+    assert row["wins"] == 1
+    assert row["draws"] == 1
+    assert row["losses"] == 1
+    assert row["forfeit_illegal"] == 1
+    assert row["win_rate"] == 1 / 3
+
+
 async def test_dashboard_filters_and_splits_changed_model_id(tmp_path):
     db = str(tmp_path / "arena.db")
     await init_db(db)
