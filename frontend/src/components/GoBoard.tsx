@@ -5,6 +5,7 @@ import {
   CELL_SIZE,
   COLUMNS,
   boardPixelSize,
+  clientPointToViewBox,
   gtpToPoint,
   intersectionPx,
   nearestIntersection,
@@ -69,8 +70,13 @@ export default function GoBoard({
 
   const handlePointer = useCallback(
     (clientX: number, clientY: number, rect: DOMRect, place: boolean) => {
-      const x = clientX - rect.left;
-      const y = clientY - rect.top;
+      const { x, y } = clientPointToViewBox(
+        clientX,
+        clientY,
+        rect,
+        dimension,
+        dimension,
+      );
       const coord = nearestIntersection(
         x,
         y,
@@ -103,7 +109,7 @@ export default function GoBoard({
       }
       setHoverCoord(coord);
     },
-    [mode, onPlace, onToggleDead, size, stoneByCoord],
+    [dimension, mode, onPlace, onToggleDead, size, stoneByCoord],
   );
 
   const gridLines = [];

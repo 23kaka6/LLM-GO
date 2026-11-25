@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  clientPointToViewBox,
   groupCoords,
   nearestIntersection,
   pointToGtp,
@@ -25,6 +26,21 @@ describe("boardGeometry", () => {
     expect(thirteen).toContainEqual([3, 3]);
     expect(thirteen).toContainEqual([6, 6]);
     expect(thirteen).toContainEqual([9, 9]);
+  });
+
+  it("maps a scaled pointer to viewBox coordinates", () => {
+    const viewBox = 600;
+    const rendered = viewBox / 2;
+    const rect = { left: 100, top: 50, width: rendered, height: rendered };
+    const center = clientPointToViewBox(
+      rect.left + rendered / 2,
+      rect.top + rendered / 2,
+      rect,
+      viewBox,
+      viewBox,
+    );
+    expect(center.x).toBe(viewBox / 2);
+    expect(center.y).toBe(viewBox / 2);
   });
 
   it("returns only the connected same-color group", () => {

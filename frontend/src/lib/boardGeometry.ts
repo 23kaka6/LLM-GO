@@ -58,6 +58,24 @@ export function starPoints(
   ];
 }
 
+export function clientPointToViewBox(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  viewBoxWidth: number,
+  viewBoxHeight: number,
+): { x: number; y: number } {
+  if (rect.width <= 0 || rect.height <= 0) {
+    return { x: NaN, y: NaN };
+  }
+  const localX = clientX - rect.left;
+  const localY = clientY - rect.top;
+  return {
+    x: (localX / rect.width) * viewBoxWidth,
+    y: (localY / rect.height) * viewBoxHeight,
+  };
+}
+
 export function nearestIntersection(
   x: number,
   y: number,
@@ -99,6 +117,7 @@ function inferBoardSize(
 export function groupCoords(
   stones: Array<{ coord: string; color: "B" | "W" }>,
   coord: string,
+  size?: 9 | 13 | 19,
 ): string[] {
   const byCoord = new Map(stones.map((s) => [s.coord, s.color]));
   const startColor = byCoord.get(coord);
@@ -106,7 +125,7 @@ export function groupCoords(
     return [];
   }
 
-  const boardSize = inferBoardSize(stones, coord);
+  const boardSize = size ?? inferBoardSize(stones, coord);
   const visited = new Set<string>();
   const queue = [coord];
   visited.add(coord);
