@@ -1,0 +1,690 @@
+import json
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
+from app.database import connect
+from app.stats import summarize_game
+from go_engine.board import BLACK, EMPTY, WHITE, Board, IllegalMove
+from go_engine.coordinates import classify_token, gtp_to_point, point_to_gtp
+
+_DEFAULT_KOMI = {9: 5.5, 13: 7.5, 19: 7.5}
+_PROMPT_MODES = {"ascii_and_history", "history_only"}
+
+
+class GameError(Exception):
+    status_code = 400
+
+    def __init__(self, error_type: str, detail: str) -> None:
+        super().__init__(detail)
+        self.error_type = error_type
+        self.detail = detail
+
+
+class GameConflict(GameError):
+    status_code = 409
+
+    def __init__(self, detail: str) -> None:
+        super().__init__("conflict", detail)
+
+
+class GameNotFound(GameError):
+    status_code = 404
+
+    def __init__(self, detail: str = "对局不存在") -> None:
+        super().__init__("not_found", detail)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _as_bool(value: object) -> bool:
+    return bool(value)
+
+
+def _parse_json(value, default):
+    if value is None or value == "":
+        return default
+    if isinstance(value, (list, dict)):
+        return value
+    return json.loads(value)
+
+
+def _opponent(color: str) -> str:
+    return "W" if color == "B" else "B"
+
+
+def _captured_of(move: dict) -> list[str]:
+    if isinstance(move.get("captured"), list):
+        return [str(coord) for coord in move["captured"]]
+    return [str(coord) for coord in _parse_json(move.get("captured_coords_json"), [])]
+
+
+def _normalize_action(coord: str, size: int) -> tuple[str, tuple[int, int] | None]:
+    kind, point = classify_token(str(coord).strip(), size)
+    if kind == "pass":
+        return "PASS", None
+    if kind == "resign":
+        return "RESIGN", None
+    if kind == "point" and point is not None:
+        return point_to_gtp(point[0], point[1], size), point
+    shown = str(coord).strip().upper()
+    if kind == "out_of_bounds":
+        raise IllegalMove("out_of_bounds", f"坐标 {shown} 超出 {size} 路棋盘，或使用了不存在的列")
+    raise IllegalMove("format", f"{coord} 不是合法坐标、PASS 或 RESIGN")
+
+
+def replay_board(moves: list[dict], size: int) -> Board:
+    """Rebuild the board from recorded moves and their recorded captures.
+
+    Reverted moves and RESIGN are skipped. PASS does not change the grid.
+    Captures come from the move record, so a placed position is reproduced
+    even when a stone would already have been removed by a fresh Board.play.
+    """
+    board = Board(size)
+    ordered = sorted(moves, key=lambda move: (move.get("ply") or 0, move.get("id") or 0))
+    for move in ordered:
+        if _as_bool(move.get("is_reverted")):
+            continue
+        coord = str(move.get("coord", "")).strip().upper()
+        if coord == "RESIGN":
+            continue
+        if coord == "PASS":
+            board.seen.add(board.position_hash())
+            continue
+        row, col = gtp_to_point(coord, size)
+        board.grid[row][col] = BLACK if move.get("color") == "B" else WHITE
+        for captured in _captured_of(move):
+            captured_row, captured_col = gtp_to_point(captured, size)
+            board.grid[captured_row][captured_col] = EMPTY
+        board.seen.add(board.position_hash())
+    return board
+
+
+@asynccontextmanager
+async def _connection(path: str):
+    conn = await connect(path)
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
+def _move_from_row(row) -> dict:
+    return {
+        "id": row["id"],
+        "game_id": row["game_id"],
+        "ply": row["ply"],
+        "actor": row["actor"],
+        "color": row["color"],
+        "coord": row["coord"],
+        "captured": _parse_json(row["captured_coords_json"], []),
+        "board_hash": row["board_hash"],
+        "is_reverted": _as_bool(row["is_reverted"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _attempt_from_row(row) -> dict:
+    is_valid = row["is_valid"]
+    if is_valid is not None:
+        is_valid = _as_bool(is_valid)
+    return {
+        "id": row["id"],
+        "game_id": row["game_id"],
+        "ply": row["ply"],
+        "attempt_index": row["attempt_index"],
+        "prompt_messages": _parse_json(row["prompt_messages_json"], None),
+        "raw_content": row["raw_content"],
+        "reasoning_content": row["reasoning_content"],
+        "finish_reason": row["finish_reason"],
+        "parsed_coord": row["parsed_coord"],
+        "is_valid": is_valid,
+        "error_type": row["error_type"],
+        "error_detail": row["error_detail"],
+        "latency_ms": row["latency_ms"],
+        "prompt_tokens": row["prompt_tokens"],
+        "completion_tokens": row["completion_tokens"],
+        "is_reverted": _as_bool(row["is_reverted"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _active(moves: list[dict]) -> list[dict]:
+    return [move for move in moves if not move["is_reverted"]]
+
+
+def _to_move(human_color: str, status: str, active_moves: list[dict]) -> str | None:
+    if status != "playing":
+        return None
+    color = "B" if len(active_moves) % 2 == 0 else "W"
+    return "human" if color == human_color else "llm"
+
+
+def _stones(board: Board) -> list[dict]:
+    stones = []
+    for row in range(board.size):
+        for col in range(board.size):
+            cell = board.grid[row][col]
+            if cell == EMPTY:
+                continue
+            stones.append(
+                {
+                    "coord": point_to_gtp(row, col, board.size),
+                    "color": "B" if cell == BLACK else "W",
+                }
+            )
+    return stones
+
+
+def _present_loaded(game_row, moves: list[dict], attempts: list[dict]) -> dict:
+    active = _active(moves)
+    next_ply = len(active) + 1
+    attempts_by_ply: dict[int, list[dict]] = {}
+    pending = []
+    for attempt in attempts:
+        if attempt["is_reverted"]:
+            continue
+        if attempt["ply"] == next_ply:
+            pending.append(attempt)
+            continue
+        attempts_by_ply.setdefault(attempt["ply"], []).append(attempt)
+
+    public_moves = []
+    for move in active:
+        public = dict(move)
+        public["attempts"] = attempts_by_ply.get(move["ply"], [])
+        public_moves.append(public)
+
+    board = replay_board(moves, game_row["board_size"])
+    payload = {
+        "id": game_row["id"],
+        "model_config_id": game_row["model_config_id"],
+        "model_name": game_row["model_name"],
+        "model_id_snapshot": game_row["model_id_snapshot"],
+        "model_config_snapshot_json": game_row["model_config_snapshot_json"],
+        "board_size": game_row["board_size"],
+        "komi": game_row["komi"],
+        "human_color": game_row["human_color"],
+        "prompt_mode": game_row["prompt_mode"],
+        "max_retries": game_row["max_retries"],
+        "status": game_row["status"],
+        "winner": game_row["winner"],
+        "termination": game_row["termination"],
+        "black_score": game_row["black_score"],
+        "white_score": game_row["white_score"],
+        "dead_stones": _parse_json(game_row["dead_stones_json"], []),
+        "has_undo": _as_bool(game_row["has_undo"]),
+        "created_at": game_row["created_at"],
+        "finished_at": game_row["finished_at"],
+        "stones": _stones(board),
+        "to_move": _to_move(game_row["human_color"], game_row["status"], active),
+        "moves": public_moves,
+        "pending_attempts": pending,
+        "stats": summarize_game(moves, attempts, game_row["termination"]),
+    }
+    return payload
+
+
+async def _fetch_game(conn, game_id: int):
+    return await (await conn.execute("SELECT * FROM games WHERE id = ?", (game_id,))).fetchone()
+
+
+async def _fetch_moves(conn, game_id: int) -> list[dict]:
+    rows = await (
+        await conn.execute(
+            "SELECT * FROM moves WHERE game_id = ? ORDER BY ply, id",
+            (game_id,),
+        )
+    ).fetchall()
+    return [_move_from_row(row) for row in rows]
+
+
+async def _fetch_attempts(conn, game_id: int) -> list[dict]:
+    rows = await (
+        await conn.execute(
+            "SELECT * FROM llm_attempts WHERE game_id = ? ORDER BY ply, attempt_index, id",
+            (game_id,),
+        )
+    ).fetchall()
+    return [_attempt_from_row(row) for row in rows]
+
+
+async def _load(conn, game_id: int):
+    game = await _fetch_game(conn, game_id)
+    if game is None:
+        return None
+    moves = await _fetch_moves(conn, game_id)
+    attempts = await _fetch_attempts(conn, game_id)
+    return game, moves, attempts
+
+
+async def _present(conn, game_id: int) -> dict:
+    loaded = await _load(conn, game_id)
+    if loaded is None:
+        raise GameNotFound()
+    return _present_loaded(*loaded)
+
+
+def _validate_create(board_size: int, human_color: str, prompt_mode: str) -> tuple[str, str]:
+    if board_size not in _DEFAULT_KOMI:
+        raise GameError("invalid", "棋盘路数只支持 9、13、19")
+    color = human_color.upper()
+    if color not in {"B", "W"}:
+        raise GameError("invalid", "human_color 必须是 B 或 W")
+    if prompt_mode not in _PROMPT_MODES:
+        raise GameError("invalid", "prompt_mode 必须是 ascii_and_history 或 history_only")
+    return color, prompt_mode
+
+
+async def create_game(
+    db: str,
+    *,
+    model_config_id: int,
+    board_size: int,
+    komi: float | None,
+    human_color: str,
+    prompt_mode: str,
+) -> dict:
+    color, mode = _validate_create(board_size, human_color, prompt_mode)
+    chosen_komi = _DEFAULT_KOMI[board_size] if komi is None else float(komi)
+    async with _connection(db) as conn:
+        row = await (
+            await conn.execute(
+                "SELECT * FROM model_configs WHERE id = ? AND is_deleted = 0",
+                (model_config_id,),
+            )
+        ).fetchone()
+        if row is None:
+            raise GameError("not_found", "模型配置不存在")
+        snapshot = json.dumps(dict(row), ensure_ascii=False)
+        cursor = await conn.execute(
+            """
+            INSERT INTO games (
+                model_config_id, model_name, model_id_snapshot, model_config_snapshot_json,
+                board_size, komi, human_color, prompt_mode, max_retries,
+                status, has_undo, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, 'playing', 0, ?)
+            """,
+            (
+                model_config_id,
+                row["name"],
+                row["model_id"],
+                snapshot,
+                board_size,
+                chosen_komi,
+                color,
+                mode,
+                _now(),
+            ),
+        )
+        await conn.commit()
+        return await _present(conn, cursor.lastrowid)
+
+
+async def get_game(db: str, game_id: int) -> dict:
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+        if loaded is None:
+            raise GameNotFound()
+        return _present_loaded(*loaded)
+
+
+async def list_games(
+    db: str,
+    *,
+    model_config_id: int | None,
+    board_size: int | None,
+    prompt_mode: str | None,
+    status: str | None,
+    termination: str | None,
+    include_undo: bool,
+    limit: int,
+    offset: int,
+) -> dict:
+    clauses = ["1 = 1"]
+    args: list[object] = []
+    if model_config_id is not None:
+        clauses.append("model_config_id = ?")
+        args.append(model_config_id)
+    if board_size is not None:
+        clauses.append("board_size = ?")
+        args.append(board_size)
+    if prompt_mode is not None:
+        clauses.append("prompt_mode = ?")
+        args.append(prompt_mode)
+    if status is not None:
+        clauses.append("status = ?")
+        args.append(status)
+    if termination is not None:
+        clauses.append("termination = ?")
+        args.append(termination)
+    if not include_undo:
+        clauses.append("has_undo = 0")
+    where = " AND ".join(clauses)
+    async with _connection(db) as conn:
+        total_row = await (
+            await conn.execute(f"SELECT COUNT(*) AS n FROM games WHERE {where}", args)
+        ).fetchone()
+        id_rows = await (
+            await conn.execute(
+                f"SELECT id FROM games WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*args, limit, offset),
+            )
+        ).fetchall()
+        items = [await _present(conn, row["id"]) for row in id_rows]
+    return {"items": items, "total": total_row["n"]}
+
+
+async def _insert_attempt(conn, game_id: int, ply: int, attempt: dict, now: str) -> None:
+    messages = attempt.get("prompt_messages")
+    if messages is None and "prompt_messages_json" in attempt:
+        messages_json = attempt["prompt_messages_json"]
+    elif messages is None:
+        messages_json = None
+    else:
+        messages_json = json.dumps(messages, ensure_ascii=False)
+    is_valid = attempt.get("is_valid")
+    if isinstance(is_valid, bool):
+        is_valid = int(is_valid)
+    await conn.execute(
+        """
+        INSERT INTO llm_attempts (
+            game_id, ply, attempt_index, prompt_messages_json, raw_content,
+            reasoning_content, finish_reason, parsed_coord, is_valid, error_type,
+            error_detail, latency_ms, prompt_tokens, completion_tokens,
+            is_reverted, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (
+            game_id,
+            attempt.get("ply", ply),
+            attempt.get("attempt_index", 0),
+            messages_json,
+            attempt.get("raw_content"),
+            attempt.get("reasoning_content"),
+            attempt.get("finish_reason"),
+            attempt.get("parsed_coord"),
+            is_valid,
+            attempt.get("error_type"),
+            attempt.get("error_detail"),
+            attempt.get("latency_ms"),
+            attempt.get("prompt_tokens"),
+            attempt.get("completion_tokens"),
+            attempt.get("created_at", now),
+        ),
+    )
+
+
+async def commit_move(
+    db: str,
+    game_id: int,
+    *,
+    actor: str,
+    coord: str,
+    attempts: list[dict] | None = None,
+) -> dict:
+    if actor not in {"human", "llm"}:
+        raise GameError("invalid", "actor 必须是 human 或 llm")
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+        if loaded is None:
+            raise GameNotFound()
+        game, moves, _attempt_rows = loaded
+        canon, point = _normalize_action(coord, game["board_size"])
+        if game["status"] == "finished":
+            raise GameConflict("对局已结束")
+        if game["status"] != "playing" and not (
+            game["status"] == "scoring" and canon == "RESIGN" and actor == "human"
+        ):
+            raise GameConflict("当前不能落子")
+
+        active = _active(moves)
+        side = "B" if len(active) % 2 == 0 else "W"
+        expected_actor = "human" if side == game["human_color"] else "llm"
+        human_resign = canon == "RESIGN" and actor == "human"
+        if human_resign:
+            move_color = game["human_color"]
+        else:
+            if actor != expected_actor:
+                raise GameConflict("还没轮到你落子")
+            move_color = side
+
+        board = replay_board(moves, game["board_size"])
+        captured: list[str] = []
+        if point is not None:
+            color_int = BLACK if move_color == "B" else WHITE
+            captured_points = board.play(color_int, point[0], point[1])
+            captured = [point_to_gtp(row, col, game["board_size"]) for row, col in captured_points]
+        digest = board.position_hash()
+        ply = len(active) + 1
+        now = _now()
+        try:
+            await conn.execute(
+                """
+                INSERT INTO moves (
+                    game_id, ply, actor, color, coord, captured_coords_json,
+                    board_hash, is_reverted, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    game_id,
+                    ply,
+                    actor,
+                    move_color,
+                    canon,
+                    json.dumps(captured, ensure_ascii=False),
+                    digest,
+                    now,
+                ),
+            )
+            for attempt in attempts or []:
+                await _insert_attempt(conn, game_id, ply, attempt, now)
+            if canon == "RESIGN":
+                if actor == "human":
+                    winner = _opponent(game["human_color"])
+                    termination = "resign_human"
+                else:
+                    winner = game["human_color"]
+                    termination = "resign_llm"
+                await conn.execute(
+                    """
+                    UPDATE games
+                    SET status = 'finished', winner = ?, termination = ?, finished_at = ?
+                    WHERE id = ?
+                    """,
+                    (winner, termination, now, game_id),
+                )
+            elif canon == "PASS" and active and str(active[-1]["coord"]).upper() == "PASS":
+                await conn.execute(
+                    "UPDATE games SET status = 'scoring' WHERE id = ?",
+                    (game_id,),
+                )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        return await _present(conn, game_id)
+
+
+async def human_move(db: str, game_id: int, coord: str) -> dict:
+    return await commit_move(db, game_id, actor="human", coord=coord)
+
+
+def _undo_ids(active: list[dict], pending: list[dict]) -> list[int]:
+    if not active and not pending:
+        raise GameConflict("没有可悔的着法")
+    if pending or (active and active[-1]["actor"] == "human"):
+        if active and active[-1]["actor"] == "human":
+            return [active[-1]["id"]]
+        return []
+    revert = [active[-1]["id"]]
+    if len(active) >= 2 and active[-2]["actor"] == "human":
+        revert.append(active[-2]["id"])
+    return revert
+
+
+async def _mark_reverted(conn, game_id: int, move_ids: list[int], plies: set[int], pending_ids: list[int]) -> None:
+    for move_id in move_ids:
+        await conn.execute("UPDATE moves SET is_reverted = 1 WHERE id = ?", (move_id,))
+    attempt_ids = set(pending_ids)
+    if plies:
+        rows = await (
+            await conn.execute(
+                f"""
+                SELECT id FROM llm_attempts
+                WHERE game_id = ? AND is_reverted = 0 AND ply IN ({", ".join("?" for _ in plies)})
+                """,
+                (game_id, *plies),
+            )
+        ).fetchall()
+        attempt_ids.update(row["id"] for row in rows)
+    for attempt_id in attempt_ids:
+        await conn.execute(
+            "UPDATE llm_attempts SET is_reverted = 1 WHERE id = ?",
+            (attempt_id,),
+        )
+
+
+async def undo(db: str, game_id: int) -> dict:
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+        if loaded is None:
+            raise GameNotFound()
+        game, moves, attempts = loaded
+        if game["status"] != "playing":
+            raise GameConflict("当前状态不能悔棋")
+        active = _active(moves)
+        next_ply = len(active) + 1
+        pending = [
+            attempt
+            for attempt in attempts
+            if not attempt["is_reverted"] and attempt["ply"] == next_ply
+        ]
+        move_ids = _undo_ids(active, pending)
+        if not move_ids and not pending:
+            raise GameConflict("没有可悔的着法")
+        plies = {move["ply"] for move in active if move["id"] in move_ids}
+        try:
+            await _mark_reverted(
+                conn,
+                game_id,
+                move_ids,
+                plies,
+                [attempt["id"] for attempt in pending],
+            )
+            await conn.execute("UPDATE games SET has_undo = 1 WHERE id = ?", (game_id,))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        return await _present(conn, game_id)
+
+
+async def resign(db: str, game_id: int) -> dict:
+    return await commit_move(db, game_id, actor="human", coord="RESIGN")
+
+
+def _dead_points(board: Board, dead: list[str]) -> tuple[set[tuple[int, int]], list[str]]:
+    points: set[tuple[int, int]] = set()
+    canonical: list[str] = []
+    for coord in dead:
+        kind, point = classify_token(str(coord).strip(), board.size)
+        shown = str(coord).strip().upper()
+        if kind != "point" or point is None:
+            if kind == "out_of_bounds":
+                raise GameError("out_of_bounds", f"死子坐标 {shown} 超出棋盘")
+            raise GameError("format", f"死子坐标 {coord} 无效")
+        row, col = point
+        label = point_to_gtp(row, col, board.size)
+        if board.grid[row][col] == EMPTY:
+            raise GameError("empty", f"死子坐标 {label} 是空点")
+        if (row, col) not in points:
+            points.add((row, col))
+            canonical.append(label)
+    canonical.sort()
+    return points, canonical
+
+
+async def _scoring_board(conn, game_id: int):
+    loaded = await _load(conn, game_id)
+    if loaded is None:
+        raise GameNotFound()
+    game, moves, _attempts = loaded
+    if game["status"] != "scoring":
+        raise GameConflict("当前不在点目阶段")
+    board = replay_board(moves, game["board_size"])
+    return game, board
+
+
+async def score_preview(db: str, game_id: int, dead: list[str]) -> dict:
+    async with _connection(db) as conn:
+        game, board = await _scoring_board(conn, game_id)
+        points, canonical = _dead_points(board, dead)
+        result = board.score(points, float(game["komi"]))
+    return {
+        "black": result.black,
+        "white": result.white,
+        "winner": result.winner,
+        "points": result.points,
+        "dead": canonical,
+    }
+
+
+async def score_confirm(db: str, game_id: int, dead: list[str]) -> dict:
+    async with _connection(db) as conn:
+        game, board = await _scoring_board(conn, game_id)
+        points, canonical = _dead_points(board, dead)
+        result = board.score(points, float(game["komi"]))
+        try:
+            await conn.execute(
+                """
+                UPDATE games
+                SET status = 'finished', winner = ?, termination = 'score',
+                    black_score = ?, white_score = ?, dead_stones_json = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (
+                    result.winner,
+                    result.black,
+                    result.white,
+                    json.dumps(canonical, ensure_ascii=False),
+                    _now(),
+                    game_id,
+                ),
+            )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        return await _present(conn, game_id)
+
+
+async def resume(db: str, game_id: int) -> dict:
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+        if loaded is None:
+            raise GameNotFound()
+        game, moves, _attempts = loaded
+        if game["status"] != "scoring":
+            raise GameConflict("当前不在点目阶段")
+        active = _active(moves)
+        try:
+            if (
+                active
+                and active[-1]["actor"] == "human"
+                and str(active[-1]["coord"]).upper() == "PASS"
+            ):
+                await _mark_reverted(
+                    conn,
+                    game_id,
+                    [active[-1]["id"]],
+                    {active[-1]["ply"]},
+                    [],
+                )
+            await conn.execute("UPDATE games SET status = 'playing' WHERE id = ?", (game_id,))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        return await _present(conn, game_id)
