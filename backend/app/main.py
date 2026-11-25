@@ -1,0 +1,75 @@
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from app.database import init_db
+from app.game_service import GameError
+from app.llm_client import chat
+from go_engine.board import IllegalMove
+
+DEFAULT_DATABASE = Path(__file__).resolve().parents[1] / "data" / "llmgo.db"
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+CORS_ORIGINS = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+]
+
+
+async def get_db() -> str:
+    DEFAULT_DATABASE.parent.mkdir(parents=True, exist_ok=True)
+    path = str(DEFAULT_DATABASE)
+    await init_db(path)
+    return path
+
+
+class LiveLLM:
+    async def chat(self, **kwargs):
+        async with httpx.AsyncClient() as client:
+            return await chat(client, **kwargs)
+
+
+def get_llm() -> LiveLLM:
+    return LiveLLM()
+
+
+def raise_mapped(exc: Exception) -> None:
+    if isinstance(exc, GameError):
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error_type": exc.error_type, "message": exc.detail},
+        ) from exc
+    if isinstance(exc, IllegalMove):
+        raise HTTPException(
+            status_code=400,
+            detail={"error_type": exc.error_type, "message": exc.detail},
+        ) from exc
+    raise exc
+
+
+def create_app() -> FastAPI:
+    from app.routers import dashboard, games, models
+
+    application = FastAPI()
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    application.include_router(models.router)
+    application.include_router(games.router)
+    application.include_router(dashboard.router)
+    if FRONTEND_DIST.is_dir():
+        application.mount(
+            "/",
+            StaticFiles(directory=str(FRONTEND_DIST), html=True),
+            name="frontend",
+        )
+    return application
+
+
+app = create_app()
