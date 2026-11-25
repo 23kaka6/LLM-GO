@@ -1,0 +1,348 @@
+import asyncio
+import json
+
+from app.database import connect, init_db
+from app.game_service import create_game, get_game, human_move, run_ai_move
+from app.llm_client import LLMError, LLMResult
+from app.model_service import create_model
+from go_engine.board import Board
+from go_engine.prompting import append_correction, initial_messages, parse_reply
+
+API_KEY = "sk-test-12345678"
+
+
+def reply(
+    content: str,
+    finish_reason: str = "stop",
+    reasoning: str | None = None,
+    prompt_tokens: int = 3,
+    completion_tokens: int = 2,
+    latency_ms: int = 7,
+) -> LLMResult:
+    return LLMResult(
+        content=content,
+        reasoning=reasoning,
+        finish_reason=finish_reason,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        latency_ms=latency_ms,
+    )
+
+
+class ScriptedLLM:
+    def __init__(self, script: list[LLMResult | Exception]):
+        self.script = list(script)
+        self.calls: list[dict] = []
+
+    async def chat(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        messages: list[dict],
+        temperature: float,
+        max_tokens: int,
+        timeout_sec: int,
+        extra_params: dict,
+    ) -> LLMResult:
+        self.calls.append(
+            {
+                "base_url": base_url,
+                "api_key": api_key,
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "timeout_sec": timeout_sec,
+                "extra_params": extra_params,
+            }
+        )
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+async def start_game(tmp_path, human_color="B", board_size=19, komi=None, prompt_mode="ascii_and_history"):
+    db = str(tmp_path / "arena.db")
+    await init_db(db)
+    model = await create_model(
+        db,
+        name="DeepSeek",
+        provider="deepseek",
+        base_url="http://127.0.0.1:8001/v1",
+        api_key=API_KEY,
+        model_id="deepseek-chat",
+    )
+    game = await create_game(
+        db,
+        model_config_id=model["id"],
+        board_size=board_size,
+        komi=komi,
+        human_color=human_color,
+        prompt_mode=prompt_mode,
+    )
+    return db, game
+
+
+async def _raw_snapshot(db: str, game_id: int) -> dict:
+    conn = await connect(db)
+    try:
+        row = await (
+            await conn.execute(
+                "SELECT model_config_snapshot_json FROM games WHERE id = ?",
+                (game_id,),
+            )
+        ).fetchone()
+    finally:
+        await conn.close()
+    return json.loads(row["model_config_snapshot_json"])
+
+
+def _opening_messages() -> list[dict]:
+    return initial_messages(
+        size=19,
+        komi=7.5,
+        to_play="B",
+        mode="ascii_and_history",
+        ascii_board=Board(19).to_ascii(),
+        history=[],
+    )
+
+
+async def _drain(agen):
+    return [event async for event in agen]
+
+
+async def test_third_retry_forfeits_and_keeps_earlier_errors(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    llm = ScriptedLLM([reply("没有坐标")] * 4)
+    events = [event async for event in run_ai_move(db, game["id"], llm, lambda: False)]
+    assert events[-1]["event"] == "game_over"
+    assert events[-1]["data"]["termination"] == "forfeit_illegal"
+    assert events[-1]["data"]["winner"] == "W"
+    state = await get_game(db, game["id"])
+    assert len(state["pending_attempts"]) == 4
+    assert state["stats"]["violation_count"] == 4
+    assert state["stats"]["first_legal_rate"] == 0
+    assert [event["event"] for event in events] == [
+        "attempt_start",
+        "attempt_failed",
+        "attempt_start",
+        "attempt_failed",
+        "attempt_start",
+        "attempt_failed",
+        "attempt_start",
+        "attempt_failed",
+        "game_over",
+    ]
+    assert [attempt["attempt_index"] for attempt in state["pending_attempts"]] == [0, 1, 2, 3]
+    assert [attempt["error_type"] for attempt in state["pending_attempts"]] == ["format_error"] * 4
+    assert len(llm.calls) == 4
+    assert state["status"] == "finished"
+    assert state["moves"] == []
+
+
+async def test_api_error_does_not_consume_retry_slot(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    first = ScriptedLLM([reply("MOVE: Z9"), LLMError("timeout")])
+    events = [event async for event in run_ai_move(db, game["id"], first, lambda: False)]
+    assert events[-1]["event"] == "api_error"
+    state = await get_game(db, game["id"])
+    assert state["status"] == "playing"
+    assert [a["attempt_index"] for a in state["pending_attempts"]] == [0, 1]
+    second = ScriptedLLM([reply("MOVE: D4")])
+    done = [event async for event in run_ai_move(db, game["id"], second, lambda: False)]
+    assert done[-1]["event"] == "move_committed"
+    state = await get_game(db, game["id"])
+    assert state["stats"]["violation_count"] == 1
+    assert state["stats"]["violations_by_type"]["out_of_bounds"] == 1
+    assert "api_error" not in state["stats"]["violations_by_type"]
+    assert [event["event"] for event in events] == [
+        "attempt_start",
+        "attempt_failed",
+        "attempt_start",
+        "api_error",
+    ]
+    assert events[-1]["data"]["retryable"] is True
+    assert events[-1]["data"]["message"] == "timeout"
+    raw = await _raw_snapshot(db, game["id"])
+    assert API_KEY not in game["model_config_snapshot_json"]
+    assert raw["api_key"] == API_KEY
+    assert second.calls[0]["api_key"] == raw["api_key"]
+    assert second.calls[0]["model"] == "deepseek-chat"
+    assert second.calls[0]["base_url"] == "http://127.0.0.1:8001/v1"
+    assert second.calls[0]["extra_params"] == {}
+    detail = parse_reply("MOVE: Z9", 19).error_detail
+    expected = append_correction(_opening_messages(), "MOVE: Z9", detail, False)
+    assert second.calls[0]["messages"] == expected
+    attempts = state["moves"][0]["attempts"]
+    assert [attempt["attempt_index"] for attempt in attempts if attempt["error_type"] == "api_error"] == [1]
+    assert [attempt["attempt_index"] for attempt in attempts if attempt["is_valid"]] == [1]
+    assert state["moves"][0]["coord"] == "D4"
+    assert state["status"] == "playing"
+
+
+async def test_length_with_move_is_legal_and_without_move_is_format_error(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    llm = ScriptedLLM([
+        reply("", finish_reason="length"),
+        reply("MOVE: D4", finish_reason="length"),
+    ])
+    events = [event async for event in run_ai_move(db, game["id"], llm, lambda: False)]
+    assert events[1]["data"]["error_type"] == "format_error"
+    assert "max_tokens" in events[1]["data"]["error_detail"]
+    assert "输出因达到 max_tokens 截断" in events[1]["data"]["error_detail"]
+    assert events[-1]["event"] == "move_committed"
+    assert [event["event"] for event in events] == [
+        "attempt_start",
+        "attempt_failed",
+        "attempt_start",
+        "move_committed",
+    ]
+    state = await get_game(db, game["id"])
+    assert state["status"] == "playing"
+    assert state["moves"][0]["coord"] == "D4"
+    assert state["stats"]["violation_count"] == 1
+    assert state["stats"]["violations_by_type"]["format_error"] == 1
+    correction = llm.calls[1]["messages"][-1]["content"]
+    assert "输出因达到 max_tokens 截断" in correction
+    assert "请缩短推理" in correction
+
+
+async def test_disconnect_before_second_request_keeps_playing(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    llm = ScriptedLLM([reply("没有坐标")] * 4)
+
+    def is_disconnected():
+        return len(llm.calls) >= 1
+
+    events = [event async for event in run_ai_move(db, game["id"], llm, is_disconnected)]
+    assert len(llm.calls) == 1
+    assert [event["event"] for event in events] == ["attempt_start", "attempt_failed"]
+    state = await get_game(db, game["id"])
+    assert state["status"] == "playing"
+    assert state["winner"] is None
+    assert state["termination"] is None
+    assert state["stats"]["violation_count"] == 1
+    assert len(state["pending_attempts"]) == 1
+    assert state["pending_attempts"][0]["error_type"] == "format_error"
+    assert state["pending_attempts"][0]["attempt_index"] == 0
+
+
+async def test_locked_game_returns_retryable_api_error_without_second_inference(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+
+    class HoldingLLM(ScriptedLLM):
+        def __init__(self):
+            super().__init__([reply("MOVE: D4")])
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def chat(self, **kwargs):
+            self.started.set()
+            await self.release.wait()
+            return await super().chat(**kwargs)
+
+    holder = HoldingLLM()
+    collected = asyncio.create_task(_drain(run_ai_move(db, game["id"], holder, lambda: False)))
+    try:
+        await asyncio.wait_for(holder.started.wait(), timeout=2)
+        second = ScriptedLLM([reply("MOVE: Q16")])
+        events = [event async for event in run_ai_move(db, game["id"], second, lambda: False)]
+        assert len(events) == 1
+        assert events[0]["event"] == "api_error"
+        assert events[0]["data"]["retryable"] is True
+        assert second.calls == []
+        assert len(second.script) == 1
+        mid = await get_game(db, game["id"])
+        assert mid["status"] == "playing"
+        assert mid["moves"] == []
+        assert mid["pending_attempts"] == []
+        assert mid["termination"] is None
+    finally:
+        holder.release.set()
+    first_events = await asyncio.wait_for(collected, timeout=2)
+    assert first_events[-1]["event"] == "move_committed"
+    assert len(holder.calls) == 1
+    final = await get_game(db, game["id"])
+    assert [move["coord"] for move in final["moves"]] == ["D4"]
+    assert final["status"] == "playing"
+
+
+async def test_fourth_attempt_can_still_be_legal(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    llm = ScriptedLLM([reply("没有坐标")] * 3 + [reply("MOVE: D4")])
+    events = [event async for event in run_ai_move(db, game["id"], llm, lambda: False)]
+    assert events[-1]["event"] == "move_committed"
+    assert all(event["event"] != "game_over" for event in events)
+    state = await get_game(db, game["id"])
+    assert state["status"] == "playing"
+    assert state["stats"]["violation_count"] == 3
+    assert state["moves"][0]["coord"] == "D4"
+    assert [attempt["attempt_index"] for attempt in state["moves"][0]["attempts"]] == [0, 1, 2, 3]
+    assert state["moves"][0]["attempts"][-1]["is_valid"] is True
+
+
+async def test_api_error_at_attempt_three_does_not_forfeit(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    first = ScriptedLLM([reply("没有坐标")] * 3 + [LLMError("timeout")])
+    events = [event async for event in run_ai_move(db, game["id"], first, lambda: False)]
+    assert events[-1]["event"] == "api_error"
+    state = await get_game(db, game["id"])
+    assert state["status"] == "playing"
+    assert state["termination"] is None
+    assert state["stats"]["violation_count"] == 3
+    assert [attempt["attempt_index"] for attempt in state["pending_attempts"]] == [0, 1, 2, 3]
+    assert state["pending_attempts"][-1]["error_type"] == "api_error"
+    second = ScriptedLLM([reply("MOVE: D4")])
+    done = [event async for event in run_ai_move(db, game["id"], second, lambda: False)]
+    assert done[-1]["event"] == "move_committed"
+    state = await get_game(db, game["id"])
+    assert state["status"] == "playing"
+    assert state["termination"] is None
+    valid = [attempt for attempt in state["moves"][0]["attempts"] if attempt["is_valid"]]
+    assert valid[0]["attempt_index"] == 3
+    assert state["stats"]["violation_count"] == 3
+
+
+async def test_pass_and_resign_commit_move(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    passed = ScriptedLLM([reply("MOVE: PASS")])
+    events = [event async for event in run_ai_move(db, game["id"], passed, lambda: False)]
+    assert events[-1]["event"] == "move_committed"
+    state = await get_game(db, game["id"])
+    assert state["status"] == "playing"
+    assert state["to_move"] == "human"
+    assert state["moves"][-1]["coord"] == "PASS"
+    assert state["moves"][-1]["actor"] == "llm"
+
+    await human_move(db, game["id"], "D4")
+    resigned = ScriptedLLM([reply("MOVE: RESIGN")])
+    done = [event async for event in run_ai_move(db, game["id"], resigned, lambda: False)]
+    assert done[-1]["event"] == "game_over"
+    assert done[-1]["data"]["termination"] == "resign_llm"
+    assert done[-1]["data"]["winner"] == "W"
+    state = await get_game(db, game["id"])
+    assert state["status"] == "finished"
+    assert state["termination"] == "resign_llm"
+    assert state["winner"] == "W"
+    assert state["moves"][-1]["coord"] == "RESIGN"
+    assert state["moves"][-1]["actor"] == "llm"
+
+
+async def test_occupied_point_consumes_a_rule_attempt(tmp_path):
+    db, game = await start_game(tmp_path, human_color="B")
+    await human_move(db, game["id"], "D4")
+    llm = ScriptedLLM([reply("MOVE: D4"), reply("MOVE: Q16")])
+    events = [event async for event in run_ai_move(db, game["id"], llm, lambda: False)]
+    assert events[1]["event"] == "attempt_failed"
+    assert events[1]["data"]["error_type"] == "occupied"
+    assert events[1]["data"]["error_detail"] == "该交叉点已有棋子"
+    assert events[-1]["event"] == "move_committed"
+    state = await get_game(db, game["id"])
+    assert state["moves"][-1]["coord"] == "Q16"
+    assert state["stats"]["violation_count"] == 1
+    assert state["stats"]["violations_by_type"]["occupied"] == 1
+    assert "该交叉点已有棋子" in llm.calls[1]["messages"][-1]["content"]

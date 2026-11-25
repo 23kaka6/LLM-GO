@@ -1,15 +1,21 @@
+import asyncio
 import json
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from app.database import connect
+from app.llm_client import LLMError
 from app.model_service import mask_api_key
 from app.stats import summarize_game
 from go_engine.board import BLACK, EMPTY, WHITE, Board, IllegalMove
 from go_engine.coordinates import classify_token, gtp_to_point, point_to_gtp
+from go_engine.prompting import append_correction, initial_messages, parse_reply
 
 _DEFAULT_KOMI = {9: 5.5, 13: 7.5, 19: 7.5}
 _PROMPT_MODES = {"ascii_and_history", "history_only"}
+_TRUNCATION_NOTE = "输出因达到 max_tokens 截断"
+_game_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
 
 class GameError(Exception):
@@ -672,6 +678,317 @@ async def score_confirm(db: str, game_id: int, dead: list[str]) -> dict:
             await conn.rollback()
             raise
         return await _present(conn, game_id)
+
+
+def _game_lock(game_id: int) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    key = (int(game_id), id(loop))
+    lock = _game_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _game_locks[key] = lock
+    return lock
+
+
+def _next_rule_index(attempts: list[dict], ply: int) -> int:
+    """Unreverted attempts on this ply, excluding api_error rows."""
+    return sum(
+        1
+        for attempt in attempts
+        if not attempt["is_reverted"]
+        and attempt["ply"] == ply
+        and attempt.get("error_type") != "api_error"
+    )
+
+
+def _prompt_messages(game, moves: list[dict], attempts: list[dict], ply: int) -> list[dict]:
+    active = _active(moves)
+    board = replay_board(moves, game["board_size"])
+    history = [(move["color"], move["coord"]) for move in active]
+    last = None
+    if active:
+        coord = str(active[-1]["coord"]).strip().upper()
+        if coord not in {"PASS", "RESIGN"}:
+            last = gtp_to_point(coord, game["board_size"])
+    to_play = "B" if len(active) % 2 == 0 else "W"
+    messages = initial_messages(
+        size=game["board_size"],
+        komi=float(game["komi"]),
+        to_play=to_play,
+        mode=game["prompt_mode"],
+        ascii_board=board.to_ascii(last),
+        history=history,
+    )
+    failures = [
+        attempt
+        for attempt in attempts
+        if not attempt["is_reverted"]
+        and attempt["ply"] == ply
+        and attempt.get("error_type") not in (None, "api_error")
+    ]
+    failures.sort(key=lambda attempt: (attempt["attempt_index"], attempt["id"]))
+    for attempt in failures:
+        truncated = (
+            attempt.get("finish_reason") == "length" and attempt.get("error_type") == "format_error"
+        )
+        messages = append_correction(
+            messages,
+            attempt.get("raw_content") or "",
+            attempt.get("error_detail") or "",
+            truncated,
+        )
+    return messages
+
+
+def _call_args(game) -> dict:
+    snapshot = json.loads(game["model_config_snapshot_json"])
+    extra_raw = snapshot.get("extra_params_json") or "{}"
+    extra = json.loads(extra_raw) if isinstance(extra_raw, str) else dict(extra_raw)
+    return {
+        "base_url": snapshot["base_url"],
+        "api_key": snapshot["api_key"],
+        "model": snapshot["model_id"],
+        "temperature": snapshot["temperature"],
+        "max_tokens": snapshot["max_tokens"],
+        "timeout_sec": snapshot["timeout_sec"],
+        "extra_params": extra,
+    }
+
+
+def _classify_result(result, size: int, board: Board, color: str) -> dict:
+    parsed = parse_reply(result.content or "", size)
+    if parsed.coord in {"PASS", "RESIGN"}:
+        return {
+            "legal": True,
+            "coord": parsed.coord,
+            "error_type": None,
+            "error_detail": None,
+            "parsed_coord": parsed.coord,
+            "truncated": False,
+        }
+    if parsed.coord is None:
+        error_type = parsed.error_type or "format_error"
+        detail = parsed.error_detail or ""
+        truncated = result.finish_reason == "length" and error_type == "format_error"
+        if truncated and _TRUNCATION_NOTE not in detail:
+            detail = f"{detail}{_TRUNCATION_NOTE}"
+        return {
+            "legal": False,
+            "coord": None,
+            "error_type": error_type,
+            "error_detail": detail,
+            "parsed_coord": None,
+            "truncated": truncated,
+        }
+    row, col = gtp_to_point(parsed.coord, size)
+    stone = BLACK if color == "B" else WHITE
+    try:
+        board.clone().play(stone, row, col)
+    except IllegalMove as exc:
+        return {
+            "legal": False,
+            "coord": parsed.coord,
+            "error_type": exc.error_type,
+            "error_detail": exc.detail,
+            "parsed_coord": parsed.coord,
+            "truncated": False,
+        }
+    return {
+        "legal": True,
+        "coord": parsed.coord,
+        "error_type": None,
+        "error_detail": None,
+        "parsed_coord": parsed.coord,
+        "truncated": False,
+    }
+
+
+def _attempt_payload(attempt_index: int, messages: list[dict], *, result=None, outcome=None, error_type=None, error_detail=None) -> dict:
+    if result is None:
+        return {
+            "attempt_index": attempt_index,
+            "prompt_messages": messages,
+            "raw_content": None,
+            "reasoning_content": None,
+            "finish_reason": None,
+            "parsed_coord": None,
+            "is_valid": False,
+            "error_type": error_type,
+            "error_detail": error_detail,
+            "latency_ms": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+        }
+    legal = bool(outcome and outcome["legal"])
+    return {
+        "attempt_index": attempt_index,
+        "prompt_messages": messages,
+        "raw_content": result.content,
+        "reasoning_content": result.reasoning,
+        "finish_reason": result.finish_reason,
+        "parsed_coord": None if outcome is None else outcome["parsed_coord"],
+        "is_valid": legal,
+        "error_type": None if outcome is None else outcome["error_type"],
+        "error_detail": None if outcome is None else outcome["error_detail"],
+        "latency_ms": result.latency_ms,
+        "prompt_tokens": result.prompt_tokens,
+        "completion_tokens": result.completion_tokens,
+    }
+
+
+async def _record_attempt(db: str, game_id: int, ply: int, attempt: dict) -> None:
+    async with _connection(db) as conn:
+        try:
+            await _insert_attempt(conn, game_id, ply, attempt, _now())
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+
+
+async def _forfeit_illegal(db: str, game_id: int, winner: str) -> None:
+    async with _connection(db) as conn:
+        try:
+            await conn.execute(
+                """
+                UPDATE games
+                SET status = 'finished', winner = ?, termination = 'forfeit_illegal', finished_at = ?
+                WHERE id = ? AND status != 'finished'
+                """,
+                (winner, _now(), game_id),
+            )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+
+
+def _game_over_event(state: dict) -> dict:
+    return {
+        "event": "game_over",
+        "data": {
+            "winner": state["winner"],
+            "termination": state["termination"],
+            "game_state": state,
+            "stats": state["stats"],
+        },
+    }
+
+
+def _move_committed_event(state: dict) -> dict:
+    move = state["moves"][-1]
+    valid = [attempt for attempt in move.get("attempts", []) if attempt.get("is_valid")]
+    return {
+        "event": "move_committed",
+        "data": {
+            "move": move,
+            "attempt": valid[-1] if valid else None,
+            "game_state": state,
+            "stats": state["stats"],
+        },
+    }
+
+
+async def run_ai_move(
+    db: str,
+    game_id: int,
+    llm,
+    is_disconnected: Callable[[], bool],
+) -> AsyncIterator[dict]:
+    """Stream one model turn. Rule attempts are 0..max_retries; api_error stops the turn.
+
+    The api_error row keeps the attempt_index already chosen for that request, so
+    the next call resumes on the same index. A disconnect checked before a request
+    leaves the game playing. A held per-game lock does not start another inference.
+    """
+    lock = _game_lock(game_id)
+    if lock.locked():
+        yield {
+            "event": "api_error",
+            "data": {"message": "模型正在思考这一手", "retryable": True},
+        }
+        return
+    await lock.acquire()
+    try:
+        while True:
+            if is_disconnected():
+                return
+            async with _connection(db) as conn:
+                loaded = await _load(conn, game_id)
+            if loaded is None:
+                raise GameNotFound()
+            game, moves, attempts = loaded
+            if game["status"] != "playing":
+                raise GameConflict("当前不能落子")
+            active = _active(moves)
+            side = "B" if len(active) % 2 == 0 else "W"
+            if side == game["human_color"]:
+                raise GameConflict("还没轮到模型落子")
+            ply = len(active) + 1
+            attempt_index = _next_rule_index(attempts, ply)
+            max_retries = int(game["max_retries"])
+            if attempt_index > max_retries:
+                await _forfeit_illegal(db, game_id, game["human_color"])
+                yield _game_over_event(await get_game(db, game_id))
+                return
+
+            messages = _prompt_messages(game, moves, attempts, ply)
+            yield {"event": "attempt_start", "data": {"ply": ply, "attempt_index": attempt_index}}
+            try:
+                result = await llm.chat(messages=messages, **_call_args(game))
+            except LLMError as exc:
+                await _record_attempt(
+                    db,
+                    game_id,
+                    ply,
+                    _attempt_payload(
+                        attempt_index,
+                        messages,
+                        error_type="api_error",
+                        error_detail=str(exc),
+                    ),
+                )
+                yield {
+                    "event": "api_error",
+                    "data": {"message": str(exc), "retryable": True},
+                }
+                return
+
+            board = replay_board(moves, game["board_size"])
+            outcome = _classify_result(result, game["board_size"], board, side)
+            attempt = _attempt_payload(attempt_index, messages, result=result, outcome=outcome)
+            if outcome["legal"]:
+                state = await commit_move(
+                    db,
+                    game_id,
+                    actor="llm",
+                    coord=outcome["coord"],
+                    attempts=[attempt],
+                )
+                yield _move_committed_event(state)
+                if state["status"] == "finished":
+                    yield _game_over_event(state)
+                return
+
+            await _record_attempt(db, game_id, ply, attempt)
+            yield {
+                "event": "attempt_failed",
+                "data": {
+                    "ply": ply,
+                    "attempt_index": attempt_index,
+                    "error_type": outcome["error_type"],
+                    "error_detail": outcome["error_detail"],
+                    "raw_content": result.content,
+                    "reasoning_content": result.reasoning,
+                    "latency_ms": result.latency_ms,
+                },
+            }
+            if attempt_index >= max_retries:
+                await _forfeit_illegal(db, game_id, game["human_color"])
+                yield _game_over_event(await get_game(db, game_id))
+                return
+    finally:
+        lock.release()
 
 
 async def resume(db: str, game_id: int) -> dict:
