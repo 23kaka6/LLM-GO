@@ -15,8 +15,23 @@ def test_dead_stone_becomes_opponent_territory():
     b = load_stones(9, stones)
     score = b.score({gtp_to_point("C3", 9)}, 5.5)
     assert score.points["C3"] == "territory_b"
-    assert score.black == 9
+    assert score.points["A1"] == "territory_b"
+    assert score.black == 81
     assert score.white == 5.5
+
+
+def test_edge_territory_splits_on_a_dame_column():
+    stones = {}
+    for rank in range(1, 10):
+        stones[f"C{rank}"] = BLACK
+        stones[f"E{rank}"] = WHITE
+    score = load_stones(9, stones).score(set(), 5.5)
+    assert score.points["A1"] == "territory_b"
+    assert score.points["B9"] == "territory_b"
+    assert score.points["D1"] == "dame"
+    assert score.points["F1"] == "territory_w"
+    assert score.black == 27
+    assert score.white == 50.5
 
 
 def test_dame_between_both_colors_scores_nothing():

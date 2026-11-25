@@ -163,7 +163,6 @@ def _classify_points(grid: list[list[int]]) -> dict[tuple[int, int], str]:
                 continue
             region: list[tuple[int, int]] = []
             colors: set[int] = set()
-            touches_edge = False
             stack = [(row, col)]
             while stack:
                 r, c = stack.pop()
@@ -171,18 +170,15 @@ def _classify_points(grid: list[list[int]]) -> dict[tuple[int, int], str]:
                     continue
                 visited.add((r, c))
                 region.append((r, c))
-                if r in (0, size - 1) or c in (0, size - 1):
-                    touches_edge = True
                 for nr, nc in _neighbors(size, r, c):
                     occupant = grid[nr][nc]
                     if occupant == EMPTY:
                         stack.append((nr, nc))
                     else:
                         colors.add(occupant)
-            # 贴边的空块没有被活子完全围住。只把不贴边、且只挨到一种颜色的空块当地。
-            if not touches_edge and colors == {BLACK}:
+            if colors == {BLACK}:
                 kind = "territory_b"
-            elif not touches_edge and colors == {WHITE}:
+            elif colors == {WHITE}:
                 kind = "territory_w"
             else:
                 kind = "dame"
