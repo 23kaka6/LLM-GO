@@ -12,6 +12,8 @@
 uvicorn app.main:app --reload --port 8000
 ```
 
+`backend/app/main.py` 将在后续任务中创建，目前尚无法启动后端服务。
+
 ### 前端
 
 在 `frontend` 目录下：
