@@ -185,3 +185,24 @@ async def test_timeout_raises_llm_error():
                 timeout_sec=5,
                 extra_params={},
             )
+
+
+@pytest.mark.asyncio
+async def test_connect_error_raises_llm_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(LLMError):
+            await chat(
+                client,
+                base_url="http://host/v1",
+                api_key="k",
+                model="m",
+                messages=[],
+                temperature=0.0,
+                max_tokens=1,
+                timeout_sec=5,
+                extra_params={},
+            )

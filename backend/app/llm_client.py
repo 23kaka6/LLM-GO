@@ -53,7 +53,7 @@ async def chat(
         response = await client.post(
             url, json=body, headers=headers, timeout=timeout_sec
         )
-    except httpx.TimeoutException as exc:
+    except httpx.HTTPError as exc:
         raise LLMError(str(exc)) from exc
 
     latency_ms = int((time.perf_counter() - started) * 1000)
