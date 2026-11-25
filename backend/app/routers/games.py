@@ -1,9 +1,14 @@
+import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+import anyio
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response, StreamingResponse
+
+from app.llm_client import LLMError
 
 from app.game_service import (
     create_game,
@@ -33,6 +38,56 @@ def _sse(event: dict) -> str:
 async def _empty() -> AsyncIterator[str]:
     if False:
         yield ""
+
+
+class _RacingLLM:
+    """Cancel an in-flight model call when the SSE client disconnects first."""
+
+    def __init__(self, inner, disconnected: asyncio.Event) -> None:
+        self.inner = inner
+        self.disconnected = disconnected
+
+    async def chat(self, **kwargs):
+        if self.disconnected.is_set():
+            raise LLMError("client disconnected")
+        call = asyncio.create_task(self.inner.chat(**kwargs))
+        stopped = asyncio.create_task(self.disconnected.wait())
+        try:
+            await asyncio.wait({call, stopped}, return_when=asyncio.FIRST_COMPLETED)
+            if call.done() and not call.cancelled():
+                return call.result()
+            call.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(call)
+            raise LLMError("client disconnected")
+        finally:
+            if not stopped.done():
+                stopped.cancel()
+            if not call.done():
+                call.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(call)
+
+
+class _DisconnectStream(StreamingResponse):
+    def __init__(self, content: AsyncIterator[str], disconnected: asyncio.Event) -> None:
+        super().__init__(content, media_type="text/event-stream")
+        self.disconnected = disconnected
+
+    async def __call__(self, scope, receive, send) -> None:
+        async def listen() -> None:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    self.disconnected.set()
+                    return
+
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(listen)
+            try:
+                await self.stream_response(send)
+            finally:
+                task_group.cancel_scope.cancel()
 
 
 @router.post("")
@@ -90,21 +145,16 @@ async def post_human_move(game_id: int, body: HumanMove, db: str = Depends(get_d
 @router.post("/{game_id}/ai-move")
 async def post_ai_move(
     game_id: int,
-    request: Request,
     db: str = Depends(get_db),
     llm=Depends(get_llm),
 ):
-    stopped = False
-
-    def is_disconnected() -> bool:
-        return stopped
-
-    agen = run_ai_move(db, game_id, llm, is_disconnected)
+    disconnected = asyncio.Event()
+    agen = run_ai_move(db, game_id, _RacingLLM(llm, disconnected), lambda: disconnected.is_set())
     try:
         first = await anext(agen)
     except StopAsyncIteration:
         await agen.aclose()
-        return StreamingResponse(_empty(), media_type="text/event-stream")
+        return _DisconnectStream(_empty(), disconnected)
     except Exception as exc:
         await agen.aclose()
         raise_mapped(exc)
@@ -113,19 +163,16 @@ async def post_ai_move(
         raise
 
     async def events() -> AsyncIterator[str]:
-        nonlocal stopped
         try:
             yield _sse(first)
             async for event in agen:
-                if stopped or await request.is_disconnected():
-                    stopped = True
+                if disconnected.is_set():
                     break
                 yield _sse(event)
         finally:
-            stopped = True
             await agen.aclose()
 
-    return StreamingResponse(events(), media_type="text/event-stream")
+    return _DisconnectStream(events(), disconnected)
 
 
 @router.post("/{game_id}/undo")

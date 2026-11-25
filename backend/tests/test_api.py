@@ -1,8 +1,10 @@
+import asyncio
 import json
 
 from fastapi.testclient import TestClient
 
 from app.database import init_db
+from app.game_service import get_game
 from app.llm_client import LLMResult
 from app.main import app, get_db, get_llm
 
@@ -274,5 +276,132 @@ async def test_http_api_covers_models_games_sse_dashboard_and_export(tmp_path):
             assert client.put(f"/api/models/{model['id']}", json={"name": "gone"}).status_code == 404
             assert client.delete(f"/api/models/{model['id']}").status_code == 404
             assert client.post(f"/api/models/{model['id']}/test").status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_unknown_model_config_is_404_and_rule_errors_stay_400(tmp_path):
+    db = str(tmp_path / "api.db")
+    await init_db(db)
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        with TestClient(app) as client:
+            missing = client.post(
+                "/api/games",
+                json={
+                    "model_config_id": 99999,
+                    "board_size": 9,
+                    "human_color": "B",
+                    "prompt_mode": "ascii_and_history",
+                },
+            )
+            assert missing.status_code == 404
+
+            ruled = client.post(
+                "/api/games",
+                json={
+                    "model_config_id": 99999,
+                    "board_size": 8,
+                    "human_color": "B",
+                    "prompt_mode": "ascii_and_history",
+                },
+            )
+            assert ruled.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+
+class HangingLLM:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def chat(self, **kwargs) -> LLMResult:
+        self.started.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        return reply("MOVE: E5")
+
+
+async def test_disconnect_during_model_call_does_not_commit_move(tmp_path):
+    db = str(tmp_path / "api.db")
+    await init_db(db)
+    llm = HangingLLM()
+    _use(db, llm)
+    try:
+        with TestClient(app) as client:
+            created = client.post(
+                "/api/models",
+                json={
+                    "name": "DeepSeek",
+                    "provider": "deepseek",
+                    "base_url": "http://127.0.0.1:8001/v1",
+                    "api_key": API_KEY,
+                    "model_id": "deepseek-chat",
+                },
+            )
+            assert created.status_code == 200
+            game = client.post(
+                "/api/games",
+                json={
+                    "model_config_id": created.json()["id"],
+                    "board_size": 9,
+                    "human_color": "W",
+                    "prompt_mode": "ascii_and_history",
+                },
+            )
+            assert game.status_code == 200
+            gid = game.json()["id"]
+
+        sent_request = False
+        client_gone = asyncio.Event()
+
+        async def receive():
+            nonlocal sent_request
+            if not sent_request:
+                sent_request = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await client_gone.wait()
+            return {"type": "http.disconnect"}
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": f"/api/games/{gid}/ai-move",
+            "raw_path": f"/api/games/{gid}/ai-move".encode(),
+            "query_string": b"",
+            "headers": [(b"host", b"test")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("test", 80),
+            "root_path": "",
+        }
+
+        async def send(message):
+            return None
+
+        async def drive():
+            await app(scope, receive, send)
+
+        task = asyncio.create_task(drive())
+        await asyncio.wait_for(llm.started.wait(), timeout=2)
+        client_gone.set()
+        try:
+            await asyncio.wait_for(llm.cancelled.wait(), timeout=0.5)
+        except TimeoutError:
+            llm.release.set()
+        else:
+            llm.release.set()
+        await asyncio.wait_for(task, timeout=2)
+
+        state = await get_game(db, gid)
+        assert state["moves"] == []
+        assert llm.cancelled.is_set()
     finally:
         app.dependency_overrides.clear()

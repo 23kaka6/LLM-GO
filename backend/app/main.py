@@ -37,8 +37,9 @@ def get_llm() -> LiveLLM:
 
 def raise_mapped(exc: Exception) -> None:
     if isinstance(exc, GameError):
+        status_code = 404 if exc.error_type == "not_found" else exc.status_code
         raise HTTPException(
-            status_code=exc.status_code,
+            status_code=status_code,
             detail={"error_type": exc.error_type, "message": exc.detail},
         ) from exc
     if isinstance(exc, IllegalMove):
