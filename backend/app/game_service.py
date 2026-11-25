@@ -7,10 +7,11 @@ from datetime import datetime, timezone
 from app.database import connect
 from app.llm_client import LLMError
 from app.model_service import mask_api_key
-from app.stats import summarize_game
+from app.stats import RULE_ERROR_TYPES, measure_game, summarize_game
 from go_engine.board import BLACK, EMPTY, WHITE, Board, IllegalMove
 from go_engine.coordinates import classify_token, gtp_to_point, point_to_gtp
 from go_engine.prompting import append_correction, initial_messages, parse_reply
+from go_engine.sgf import moves_to_sgf
 
 _DEFAULT_KOMI = {9: 5.5, 13: 7.5, 19: 7.5}
 _PROMPT_MODES = {"ascii_and_history", "history_only"}
@@ -989,6 +990,276 @@ async def run_ai_move(
                 return
     finally:
         lock.release()
+
+
+def _model_color(human_color: str) -> str:
+    return "W" if human_color == "B" else "B"
+
+
+def _margin_text(black_score: float, white_score: float) -> str:
+    margin = abs(float(black_score) - float(white_score))
+    return f"{margin:.10f}".rstrip("0").rstrip(".")
+
+
+def _sgf_result(game) -> str:
+    termination = game["termination"]
+    winner = game["winner"]
+    if termination == "score":
+        black_score = game["black_score"]
+        white_score = game["white_score"]
+        if (
+            winner not in {"B", "W"}
+            or black_score is None
+            or white_score is None
+            or float(black_score) == float(white_score)
+        ):
+            return "0"
+        return f"{winner}+{_margin_text(black_score, white_score)}"
+    if termination in {"resign_human", "resign_llm"} and winner in {"B", "W"}:
+        return f"{winner}+R"
+    if termination == "forfeit_illegal" and winner in {"B", "W"}:
+        return f"{winner}+F"
+    return ""
+
+
+def _was_reverted_before(moves: list[dict], move: dict, anchor_id: int) -> bool:
+    if not move["is_reverted"]:
+        return False
+    return any(
+        other["id"] > move["id"] and other["id"] < anchor_id and other["ply"] <= move["ply"]
+        for other in moves
+    )
+
+
+def _mainline_before(moves: list[dict], ply: int, anchor_id: int) -> list[dict]:
+    prefix = [
+        move
+        for move in moves
+        if move["id"] < anchor_id
+        and move["ply"] < ply
+        and not _was_reverted_before(moves, move, anchor_id)
+    ]
+    prefix.sort(key=lambda move: (move["ply"], move["id"]))
+    return prefix
+
+
+def _ascii_before(moves: list[dict], size: int) -> str:
+    playable = [dict(move, is_reverted=False) for move in moves]
+    board = replay_board(playable, size)
+    last = None
+    for move in playable:
+        coord = str(move.get("coord", "")).strip().upper()
+        if coord and coord not in {"PASS", "RESIGN"}:
+            last = gtp_to_point(coord, size)
+    return board.to_ascii(last)
+
+
+def _history_before(moves: list[dict]) -> list[dict]:
+    return [{"color": move["color"], "coord": move["coord"]} for move in moves]
+
+
+def _export_attempt(attempt: dict) -> dict:
+    return {
+        "attempt_index": attempt["attempt_index"],
+        "prompt_messages": attempt["prompt_messages"],
+        "raw_content": attempt["raw_content"],
+        "reasoning_content": attempt["reasoning_content"],
+        "parsed_coord": attempt["parsed_coord"],
+        "is_valid": attempt["is_valid"],
+        "error_type": attempt["error_type"],
+        "error_detail": attempt["error_detail"],
+        "latency_ms": attempt["latency_ms"],
+        "prompt_tokens": attempt["prompt_tokens"],
+        "completion_tokens": attempt["completion_tokens"],
+    }
+
+
+def _jsonl_record(game, moves: list[dict], ply: int, anchor_id: int, move: dict | None, attempts: list[dict]) -> dict:
+    prefix = _mainline_before(moves, ply, anchor_id)
+    if move is None:
+        color = "B" if len(prefix) % 2 == 0 else "W"
+        final_coord = None
+        succeeded = False
+        is_reverted = bool(attempts) and all(attempt["is_reverted"] for attempt in attempts)
+    else:
+        color = move["color"]
+        final_coord = move["coord"]
+        succeeded = not move["is_reverted"]
+        is_reverted = move["is_reverted"]
+    ordered = sorted(attempts, key=lambda attempt: (attempt["attempt_index"], attempt["id"]))
+    return {
+        "game_id": game["id"],
+        "model_id": game["model_id_snapshot"],
+        "board_size": game["board_size"],
+        "komi": game["komi"],
+        "prompt_mode": game["prompt_mode"],
+        "ply": ply,
+        "color": color,
+        "board_ascii_before": _ascii_before(prefix, game["board_size"]),
+        "move_history_before": _history_before(prefix),
+        "attempts": [_export_attempt(attempt) for attempt in ordered],
+        "final_coord": final_coord,
+        "succeeded": succeeded,
+        "is_reverted": is_reverted,
+        "game_winner": game["winner"],
+        "game_termination": game["termination"],
+    }
+
+
+def _jsonl_records(game, moves: list[dict], attempts: list[dict]) -> list[dict]:
+    records = []
+    consumed: set[int] = set()
+    llm_moves = [move for move in moves if move["actor"] == "llm"]
+    for move in llm_moves:
+        matched = [
+            attempt
+            for attempt in attempts
+            if attempt["ply"] == move["ply"] and attempt["is_reverted"] == move["is_reverted"]
+        ]
+        consumed.update(attempt["id"] for attempt in matched)
+        records.append((move["ply"], move["id"], _jsonl_record(game, moves, move["ply"], move["id"], move, matched)))
+    leftover: dict[tuple[int, bool], list[dict]] = {}
+    for attempt in attempts:
+        if attempt["id"] in consumed:
+            continue
+        leftover.setdefault((attempt["ply"], attempt["is_reverted"]), []).append(attempt)
+    for (ply, _reverted), group in leftover.items():
+        anchor = min(attempt["id"] for attempt in group)
+        records.append((ply, anchor, _jsonl_record(game, moves, ply, anchor, None, group)))
+    records.sort(key=lambda item: (item[0], item[1]))
+    return [record for _, _, record in records]
+
+
+def _dashboard_row(model_config_id: int, model_id_snapshot: str | None, items: list[tuple]) -> dict:
+    violations = {name: 0 for name in RULE_ERROR_TYPES}
+    decision_count = 0
+    first_legal_count = 0
+    retry_sum = 0
+    latency_sum = 0
+    latency_count = 0
+    finished_count = 0
+    wins = 0
+    losses = 0
+    forfeit_illegal = 0
+    latest_name = None
+    latest_id = -1
+    for game, moves, attempts in items:
+        if game["id"] >= latest_id:
+            latest_id = game["id"]
+            latest_name = game["model_name"]
+        measured = measure_game(moves, attempts, game["termination"])
+        for name in RULE_ERROR_TYPES:
+            violations[name] += measured["violations_by_type"][name]
+        decision_count += measured["decision_count"]
+        first_legal_count += measured["first_legal_count"]
+        retry_sum += measured["retry_sum"]
+        latency_sum += measured["latency_sum"]
+        latency_count += measured["latency_count"]
+        if game["status"] != "finished":
+            continue
+        finished_count += 1
+        forfeited = game["termination"] == "forfeit_illegal"
+        if forfeited:
+            forfeit_illegal += 1
+        if not forfeited and game["winner"] == _model_color(game["human_color"]):
+            wins += 1
+        else:
+            losses += 1
+    return {
+        "model_config_id": model_config_id,
+        "model_id_snapshot": model_id_snapshot,
+        "model_name": latest_name,
+        "game_count": len(items),
+        "finished_count": finished_count,
+        "wins": wins,
+        "losses": losses,
+        "forfeit_illegal": forfeit_illegal,
+        "win_rate": wins / finished_count if finished_count else None,
+        "decision_count": decision_count,
+        "first_legal_rate": first_legal_count / decision_count if decision_count else None,
+        "violation_count": sum(violations.values()),
+        "violations_by_type": violations,
+        "avg_retries": retry_sum / decision_count if decision_count else None,
+        "avg_latency_ms": latency_sum / latency_count if latency_count else None,
+    }
+
+
+async def dashboard(
+    db: str,
+    *,
+    board_size: int | None = None,
+    prompt_mode: str | None = None,
+    include_undo: bool = False,
+    finished_only: bool = True,
+) -> list[dict]:
+    clauses = ["1 = 1"]
+    args: list[object] = []
+    if board_size is not None:
+        clauses.append("board_size = ?")
+        args.append(board_size)
+    if prompt_mode is not None:
+        clauses.append("prompt_mode = ?")
+        args.append(prompt_mode)
+    if not include_undo:
+        clauses.append("has_undo = 0")
+    if finished_only:
+        clauses.append("status = 'finished'")
+    where = " AND ".join(clauses)
+    grouped: dict[tuple, list] = {}
+    async with _connection(db) as conn:
+        rows = await (
+            await conn.execute(f"SELECT id FROM games WHERE {where} ORDER BY id", args)
+        ).fetchall()
+        for row in rows:
+            loaded = await _load(conn, row["id"])
+            if loaded is None:
+                continue
+            game, moves, attempts = loaded
+            key = (game["model_config_id"], game["model_id_snapshot"])
+            grouped.setdefault(key, []).append((game, moves, attempts))
+    result = [
+        _dashboard_row(config_id, model_id, items)
+        for (config_id, model_id), items in grouped.items()
+    ]
+    result.sort(key=lambda row: (row["model_config_id"], row["model_id_snapshot"] or ""))
+    return result
+
+
+async def export_sgf(db: str, game_id: int) -> str:
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+        if loaded is None:
+            raise GameNotFound()
+        game, moves, _attempts = loaded
+    active = [move for move in moves if not move["is_reverted"]]
+    active.sort(key=lambda move: (move["ply"], move["id"]))
+    model_name = game["model_name"] or "Model"
+    if game["human_color"] == "B":
+        black_name, white_name = "Human", model_name
+    else:
+        black_name, white_name = model_name, "Human"
+    created = game["created_at"] or ""
+    return moves_to_sgf(
+        size=game["board_size"],
+        komi=float(game["komi"]),
+        black_name=black_name,
+        white_name=white_name,
+        result=_sgf_result(game),
+        date=created[:10],
+        moves=[(move["color"], move["coord"]) for move in active],
+    )
+
+
+async def export_jsonl(db: str, game_id: int) -> str:
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+        if loaded is None:
+            raise GameNotFound()
+        game, moves, attempts = loaded
+    records = _jsonl_records(game, moves, attempts)
+    if not records:
+        return ""
+    return "\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n"
 
 
 async def resume(db: str, game_id: int) -> dict:
