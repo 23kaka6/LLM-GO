@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from app.llm_client import LLMError, LLMResult, chat
+from app.main import llm_http_client
 
 
 def _success_payload():
@@ -206,3 +207,19 @@ async def test_connect_error_raises_llm_error():
                 timeout_sec=5,
                 extra_params={},
             )
+
+
+@pytest.mark.asyncio
+async def test_loopback_ignores_system_proxy(monkeypatch):
+    monkeypatch.setattr(
+        "httpx._utils.getproxies",
+        lambda: {"http": "http://127.0.0.1:9", "https": "http://127.0.0.1:9"},
+    )
+    client = llm_http_client()
+    try:
+        local = client._transport_for_url(httpx.URL("http://127.0.0.1:8765/v1/chat/completions"))
+        remote = client._transport_for_url(httpx.URL("https://api.example.com/v1/chat/completions"))
+        assert local is client._transport
+        assert remote is not client._transport
+    finally:
+        await client.aclose()

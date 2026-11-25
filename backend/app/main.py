@@ -25,9 +25,24 @@ async def get_db() -> str:
     return path
 
 
+def llm_http_client() -> httpx.AsyncClient:
+    """Keep the system proxy for remote models, and call loopback directly.
+
+    httpx trusts the Windows proxy registry. That proxy answers 502 for a
+    model server bound to another local port, so loopback mounts stay direct.
+    """
+    return httpx.AsyncClient(
+        mounts={
+            "all://127.0.0.1": None,
+            "all://localhost": None,
+            "all://[::1]": None,
+        }
+    )
+
+
 class LiveLLM:
     async def chat(self, **kwargs):
-        async with httpx.AsyncClient() as client:
+        async with llm_http_client() as client:
             return await chat(client, **kwargs)
 
 
