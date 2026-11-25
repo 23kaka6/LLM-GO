@@ -525,3 +525,131 @@ async def test_jsonl_undone_attempt_without_move_stays_its_own_row(tmp_path):
     assert by_coord["D4"]["is_reverted"] is True
     assert by_coord[None]["is_reverted"] is True
     assert by_coord[None]["move_history_before"] == []
+
+
+async def test_jsonl_api_error_without_move_stays_apart_from_later_move(tmp_path):
+    db = str(tmp_path / "arena.db")
+    await init_db(db)
+    model = await _model(db)
+    game = await _game(db, model["id"], human_color="B")
+    await human_move(db, game["id"], "D4")
+    conn = await connect(db)
+    try:
+        await conn.execute(
+            """
+            INSERT INTO llm_attempts (
+                game_id, ply, attempt_index, prompt_messages_json, error_type,
+                is_valid, is_reverted, created_at
+            ) VALUES (?, 2, 0, ?, 'api_error', 0, 0, ?)
+            """,
+            (
+                game["id"],
+                json.dumps([{"role": "user", "content": "API-OLD"}], ensure_ascii=False),
+                "2026-11-25T00:00:02+00:00",
+            ),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+    from app.game_service import undo
+
+    await undo(db, game["id"])
+    await human_move(db, game["id"], "C6")
+    await commit_move(
+        db,
+        game["id"],
+        actor="llm",
+        coord="Q16",
+        attempts=[
+            {
+                **_legal("Q16", 9),
+                "prompt_messages": [{"role": "user", "content": "KEPT"}],
+            }
+        ],
+    )
+    await undo(db, game["id"])
+    conn = await connect(db)
+    try:
+        await conn.execute(
+            "UPDATE moves SET created_at = ? WHERE game_id = ? AND coord = 'D4'",
+            ("2026-11-25T00:00:01+00:00", game["id"]),
+        )
+        await conn.execute(
+            "UPDATE moves SET created_at = ? WHERE game_id = ? AND coord = 'C6'",
+            ("2026-11-25T00:00:03+00:00", game["id"]),
+        )
+        await conn.execute(
+            "UPDATE moves SET created_at = ? WHERE game_id = ? AND coord = 'Q16'",
+            ("2026-11-25T00:00:04+00:00", game["id"]),
+        )
+        await conn.execute(
+            """
+            UPDATE llm_attempts SET created_at = ?
+            WHERE game_id = ? AND error_type IS NULL
+            """,
+            ("2026-11-25T00:00:04+00:00", game["id"]),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+    lines = _jsonl(await export_jsonl(db, game["id"]))
+    assert len(lines) == 2
+    by_coord = {line["final_coord"]: line for line in lines}
+    assert [attempt["prompt_messages"] for attempt in by_coord["Q16"]["attempts"]] == [
+        [{"role": "user", "content": "KEPT"}]
+    ]
+    assert "API-OLD" not in json.dumps(by_coord["Q16"]["attempts"])
+    assert by_coord[None]["is_reverted"] is True
+    assert [attempt["prompt_messages"] for attempt in by_coord[None]["attempts"]] == [
+        [{"role": "user", "content": "API-OLD"}]
+    ]
+    assert "KEPT" not in json.dumps(by_coord[None]["attempts"])
+
+
+async def test_jsonl_api_error_stays_with_move_when_no_move_is_between(tmp_path):
+    db = str(tmp_path / "arena.db")
+    await init_db(db)
+    model = await _model(db)
+    game = await _game(db, model["id"], human_color="W")
+    conn = await connect(db)
+    try:
+        await conn.execute(
+            """
+            INSERT INTO llm_attempts (
+                game_id, ply, attempt_index, prompt_messages_json, error_type,
+                is_valid, is_reverted, created_at
+            ) VALUES (?, 1, 0, ?, 'api_error', 0, 0, ?)
+            """,
+            (
+                game["id"],
+                json.dumps([{"role": "user", "content": "API-ERR"}], ensure_ascii=False),
+                "2026-11-25T00:00:00+00:00",
+            ),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+    await commit_move(
+        db,
+        game["id"],
+        actor="llm",
+        coord="D4",
+        attempts=[
+            {
+                **_legal("D4", 9),
+                "prompt_messages": [{"role": "user", "content": "KEPT"}],
+            }
+        ],
+    )
+    from app.game_service import undo
+
+    await undo(db, game["id"])
+    lines = _jsonl(await export_jsonl(db, game["id"]))
+    assert len(lines) == 1
+    assert lines[0]["final_coord"] == "D4"
+    assert lines[0]["is_reverted"] is True
+    assert [attempt["prompt_messages"] for attempt in lines[0]["attempts"]] == [
+        [{"role": "user", "content": "API-ERR"}],
+        [{"role": "user", "content": "KEPT"}],
+    ]

@@ -1084,22 +1084,33 @@ def _attempt_stamp(attempt: dict) -> str:
     return attempt.get("created_at") or ""
 
 
-def _generation_break(previous: dict, attempt: dict) -> bool:
+def _move_strictly_between(previous: dict, attempt: dict, moves: list[dict]) -> bool:
+    """True when any move, human or model, was recorded between two attempts.
+
+    Comparison uses created_at only. Attempt ids and move ids stay apart.
+    """
+    start = _attempt_stamp(previous)
+    end = _attempt_stamp(attempt)
+    return any(start < (move.get("created_at") or "") < end for move in moves)
+
+
+def _generation_break(previous: dict, attempt: dict, moves: list[dict]) -> bool:
     """A later decision on the same ply starts again at attempt_index 0.
 
-    api_error keeps the same index inside one generation. Reverted attempts
-    that never became a move are a separate generation from the next streak.
+    An api_error and the next rule attempt share an index when they are one
+    thinking session. They stay together unless a move row sits strictly
+    between their timestamps.
     """
     prev_index = int(previous.get("attempt_index") or 0)
     index = int(attempt.get("attempt_index") or 0)
     if index > prev_index:
         return False
     if index == prev_index and previous.get("error_type") == "api_error":
-        return bool(previous.get("is_reverted")) != bool(attempt.get("is_reverted"))
+        return _move_strictly_between(previous, attempt, moves)
     return True
 
 
-def _generation_groups(attempts: list[dict]) -> list[list[dict]]:
+def _generation_groups(attempts: list[dict], moves: list[dict]) -> list[list[dict]]:
     ordered = sorted(
         attempts,
         key=lambda attempt: (
@@ -1111,7 +1122,7 @@ def _generation_groups(attempts: list[dict]) -> list[list[dict]]:
     groups: list[list[dict]] = []
     current: list[dict] = []
     for attempt in ordered:
-        if current and _generation_break(current[-1], attempt):
+        if current and _generation_break(current[-1], attempt, moves):
             groups.append(current)
             current = []
         current.append(attempt)
@@ -1151,7 +1162,7 @@ def _attempts_for_move(move: dict, moves: list[dict], attempts: list[dict]) -> l
         if stamp > move_stamp:
             continue
         window.append(attempt)
-    for group in _generation_groups(window):
+    for group in _generation_groups(window, moves):
         if any(_attempt_stamp(attempt) == move_stamp for attempt in group):
             return group
     return []
@@ -1206,7 +1217,7 @@ def _jsonl_records(game, moves: list[dict], attempts: list[dict]) -> list[dict]:
         leftover.setdefault(attempt["ply"], []).append(attempt)
     mainline = _unreverted_mainline(moves)
     for ply, pending in leftover.items():
-        for seq, group in enumerate(_generation_groups(pending)):
+        for seq, group in enumerate(_generation_groups(pending, moves)):
             record = _jsonl_record(game, ply, mainline, None, group)
             stamp = min(_attempt_stamp(attempt) for attempt in group)
             records.append((ply, stamp, 1, seq, record))
