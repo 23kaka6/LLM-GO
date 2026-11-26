@@ -349,6 +349,30 @@ export default function ArenaPage() {
     }
   };
 
+  const onEnterScoring = async () => {
+    if (!game || busy || game.status !== "playing") return;
+    setBusy(true);
+    setActionError(null);
+    setApiError(null);
+    try {
+      const next = await api.games.enterScoring(game.id);
+      setGame(next);
+      setLiveFailures([]);
+      setDead([]);
+      await loadPreview(next.id, []);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "无法进入算目");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onResetDead = () => {
+    if (!game || game.status !== "scoring" || busy) return;
+    setDead([]);
+    void loadPreview(game.id, []);
+  };
+
   const onConfirm = async () => {
     if (!game || busy || game.status !== "scoring") return;
     setBusy(true);
@@ -490,9 +514,17 @@ export default function ArenaPage() {
               </p>
             ) : null}
             {game.status === "scoring" && preview ? (
-              <p className="text-sm">
-                预览：黑 {preview.black} · 白 {preview.white}（含贴目） · {sideLabel(preview.winner)}
-              </p>
+              <div className="flex flex-col gap-1 rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-sm">
+                <p className="font-medium text-[var(--text-h)]">
+                  中国规则算目预览：黑 {preview.black} 目 · 白 {preview.white} 目（含贴目 {game.komi}） ·{" "}
+                  {preview.winner === "draw"
+                    ? "和棋"
+                    : `${sideLabel(preview.winner)}（差 ${Math.abs(preview.black - preview.white)} 目）`}
+                </p>
+                <p className="text-xs opacity-80">
+                  点击棋盘上的棋子可标记或取消整块死子（当前已标死子 {dead.length} 颗），确认无误后点击「确认结算」结束对局。
+                </p>
+              </div>
             ) : null}
             <div className="flex flex-wrap gap-2">
               {game.status === "playing" ? (
@@ -502,6 +534,14 @@ export default function ArenaPage() {
                   </button>
                   <button type="button" className={`${btn} border-[var(--border)]`} disabled={!canUndo} onClick={() => void onUndo()}>
                     悔棋
+                  </button>
+                  <button
+                    type="button"
+                    className={`${btn} border-[var(--accent-border)] text-[var(--accent)]`}
+                    disabled={busy}
+                    onClick={() => void onEnterScoring()}
+                  >
+                    结束对局算目
                   </button>
                   <button
                     type="button"
@@ -523,9 +563,27 @@ export default function ArenaPage() {
                   >
                     确认结算
                   </button>
+                  <button
+                    type="button"
+                    className={`${btn} border-[var(--border)]`}
+                    disabled={busy || dead.length === 0}
+                    onClick={onResetDead}
+                  >
+                    重置死子
+                  </button>
                   <button type="button" className={`${btn} border-[var(--border)]`} disabled={busy} onClick={() => void onResume()}>
                     继续对弈
                   </button>
+                </>
+              ) : null}
+              {game.status === "finished" ? (
+                <>
+                  <Link to={`/replay/${game.id}`} className={`${btn} border-[var(--border)]`}>
+                    复盘本局
+                  </Link>
+                  <Link to="/dashboard" className={`${btn} border-[var(--border)]`}>
+                    多模型看板
+                  </Link>
                 </>
               ) : null}
             </div>

@@ -48,3 +48,33 @@ def test_ascii_labels_skip_i_and_put_rank_1_at_the_bottom():
     assert "I" not in lines[0].split()
     assert lines[-1].startswith(" 1 ")
     assert lines[0].split()[3] == "D"
+    # Fixed cell width keeps (X) aligned with regular rows
+    row4 = lines[-4]
+    row1 = lines[-1]
+    assert "(X)" in row4
+    assert len(row4) == len(row1)
+
+
+def test_tactical_summary_lists_stones_atari_ko_and_local_window():
+    assert Board(19).tactical_summary(BLACK) == ""
+
+    # Ko position + 1-liberty white group after white captures on D4
+    b = load_stones(
+        19,
+        {
+            "C5": WHITE,
+            "C3": WHITE,
+            "B4": WHITE,
+            "C4": BLACK,
+            "D5": BLACK,
+            "D3": BLACK,
+            "E4": BLACK,
+        },
+    )
+    b.play(WHITE, *gtp_to_point("D4", 19))
+    summary = b.tactical_summary(BLACK, last_move=gtp_to_point("D4", 19))
+    assert "盘面活子" in summary
+    assert "可直接提子" in summary
+    assert "当前打劫禁着点（不可落子）：[C4]" in summary
+    assert "上一手 D4 周边局部视野" in summary
+    assert "(O)" in summary

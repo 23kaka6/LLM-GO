@@ -223,3 +223,42 @@ async def test_loopback_ignores_system_proxy(monkeypatch):
         assert remote is not client._transport
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_empty_timeout_and_malformed_json_produce_clear_llm_error():
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as client:
+        with pytest.raises(LLMError) as exc_info:
+            await chat(
+                client,
+                base_url="http://host/v1",
+                api_key="k",
+                model="m",
+                messages=[],
+                temperature=0.0,
+                max_tokens=1,
+                timeout_sec=180,
+                extra_params={},
+            )
+        assert "ReadTimeout" in str(exc_info.value)
+        assert "180s" in str(exc_info.value)
+
+    def bad_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="not-json")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_json_handler)) as client:
+        with pytest.raises(LLMError):
+            await chat(
+                client,
+                base_url="http://host/v1",
+                api_key="k",
+                model="m",
+                messages=[],
+                temperature=0.0,
+                max_tokens=1,
+                timeout_sec=5,
+                extra_params={},
+            )

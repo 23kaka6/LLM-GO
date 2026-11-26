@@ -369,3 +369,23 @@ async def test_occupied_point_consumes_a_rule_attempt(tmp_path):
     assert state["stats"]["violation_count"] == 1
     assert state["stats"]["violations_by_type"]["occupied"] == 1
     assert "该交叉点已有棋子" in llm.calls[1]["messages"][-1]["content"]
+
+
+async def test_ongoing_game_uses_updated_max_tokens_and_timeout_for_same_model(tmp_path):
+    from app.model_service import update_model
+
+    db, game = await start_game(tmp_path, human_color="W")
+    await update_model(
+        db,
+        game["model_config_id"],
+        max_tokens=9192,
+        timeout_sec=240,
+        temperature=0.1,
+    )
+    llm = ScriptedLLM([reply("MOVE: Q16")])
+    events = [event async for event in run_ai_move(db, game["id"], llm, lambda: False)]
+    assert events[-1]["event"] == "move_committed"
+    assert llm.calls[0]["max_tokens"] == 9192
+    assert llm.calls[0]["timeout_sec"] == 240
+    assert llm.calls[0]["temperature"] == 0.1
+    assert llm.calls[0]["api_key"] == API_KEY

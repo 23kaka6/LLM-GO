@@ -245,6 +245,8 @@ export const api = {
       request<GameState>(`/games/${id}/human-move`, jsonBody({ coord })),
     undo: (id: number) => request<GameState>(`/games/${id}/undo`, { method: "POST" }),
     resign: (id: number) => request<GameState>(`/games/${id}/resign`, { method: "POST" }),
+    enterScoring: (id: number) =>
+      request<GameState>(`/games/${id}/enter-scoring`, { method: "POST" }),
     scorePreview: (id: number, dead: string[]) =>
       request<ScorePreview>(`/games/${id}/score-preview`, jsonBody({ dead })),
     scoreConfirm: (id: number, dead: string[]) =>

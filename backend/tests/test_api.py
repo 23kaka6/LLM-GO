@@ -405,3 +405,58 @@ async def test_disconnect_during_model_call_does_not_commit_move(tmp_path):
         assert llm.cancelled.is_set()
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_enter_scoring_directly_and_score_or_resume(tmp_path):
+    db = str(tmp_path / "api.db")
+    await init_db(db)
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        with TestClient(app) as client:
+            model = client.post(
+                "/api/models",
+                json={
+                    "name": "Spark",
+                    "provider": "xfyun",
+                    "base_url": "http://127.0.0.1:8001/v1",
+                    "api_key": API_KEY,
+                    "model_id": "spark-x2.6",
+                },
+            ).json()
+            game = client.post(
+                "/api/games",
+                json={
+                    "model_config_id": model["id"],
+                    "board_size": 9,
+                    "human_color": "B",
+                    "prompt_mode": "ascii_and_history",
+                },
+            ).json()
+            gid = game["id"]
+            assert client.post(f"/api/games/{gid}/human-move", json={"coord": "D4"}).status_code == 200
+
+            scoring = client.post(f"/api/games/{gid}/enter-scoring")
+            assert scoring.status_code == 200
+            assert scoring.json()["status"] == "scoring"
+            assert client.post(f"/api/games/{gid}/enter-scoring").status_code == 409
+
+            preview = client.post(f"/api/games/{gid}/score-preview", json={"dead": []})
+            assert preview.status_code == 200
+            assert preview.json()["black"] == 81.0
+            assert preview.json()["white"] == 5.5
+
+            resumed = client.post(f"/api/games/{gid}/resume")
+            assert resumed.status_code == 200
+            assert resumed.json()["status"] == "playing"
+            assert resumed.json()["has_undo"] is False
+
+            assert client.post(f"/api/games/{gid}/enter-scoring").status_code == 200
+            finished = client.post(f"/api/games/{gid}/score-confirm", json={"dead": []})
+            assert finished.status_code == 200
+            assert finished.json()["status"] == "finished"
+            assert finished.json()["termination"] == "score"
+            assert finished.json()["winner"] == "B"
+            assert finished.json()["black_score"] == 81.0
+            assert finished.json()["white_score"] == 5.5
+    finally:
+        app.dependency_overrides.clear()

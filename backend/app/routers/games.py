@@ -12,6 +12,7 @@ from app.llm_client import LLMError
 
 from app.game_service import (
     create_game,
+    enter_scoring,
     export_jsonl,
     export_sgf,
     get_game,
@@ -71,7 +72,11 @@ class _RacingLLM:
 
 class _DisconnectStream(StreamingResponse):
     def __init__(self, content: AsyncIterator[str], disconnected: asyncio.Event) -> None:
-        super().__init__(content, media_type="text/event-stream")
+        super().__init__(
+            content,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
         self.disconnected = disconnected
 
     async def __call__(self, scope, receive, send) -> None:
@@ -165,14 +170,45 @@ async def post_ai_move(
     async def events() -> AsyncIterator[str]:
         try:
             yield _sse(first)
-            async for event in agen:
-                if disconnected.is_set():
-                    break
-                yield _sse(event)
+            while not disconnected.is_set():
+                next_task = asyncio.create_task(anext(agen))
+                stop_task = asyncio.create_task(disconnected.wait())
+                try:
+                    while not next_task.done() and not stop_task.done():
+                        done, _ = await asyncio.wait(
+                            {next_task, stop_task},
+                            timeout=15.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            yield ": ping\n\n"
+                    if next_task.done() and not next_task.cancelled():
+                        try:
+                            event = next_task.result()
+                        except StopAsyncIteration:
+                            return
+                        yield _sse(event)
+                    else:
+                        return
+                finally:
+                    if not stop_task.done():
+                        stop_task.cancel()
+                    if not next_task.done():
+                        next_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                            await next_task
         finally:
             await agen.aclose()
 
     return _DisconnectStream(events(), disconnected)
+
+
+@router.post("/{game_id}/enter-scoring")
+async def post_enter_scoring(game_id: int, db: str = Depends(get_db)) -> dict:
+    try:
+        return await enter_scoring(db, game_id)
+    except Exception as exc:
+        raise_mapped(exc)
 
 
 @router.post("/{game_id}/undo")

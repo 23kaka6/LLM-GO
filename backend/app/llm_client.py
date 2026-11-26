@@ -49,20 +49,27 @@ async def chat(
         headers["Authorization"] = f"Bearer {api_key}"
 
     started = time.perf_counter()
+    req_timeout = httpx.Timeout(float(timeout_sec), connect=min(30.0, float(timeout_sec)))
     try:
         response = await client.post(
-            url, json=body, headers=headers, timeout=timeout_sec
+            url, json=body, headers=headers, timeout=req_timeout
         )
     except httpx.HTTPError as exc:
-        raise LLMError(str(exc)) from exc
+        detail = str(exc).strip()
+        if not detail:
+            detail = f"{type(exc).__name__}（请求超时或连接中断，当前超时限制 {timeout_sec}s）"
+        raise LLMError(detail) from exc
 
     latency_ms = int((time.perf_counter() - started) * 1000)
 
     if response.status_code >= 400:
         raise LLMError(f"HTTP {response.status_code}: {response.text}")
 
-    data = response.json()
-    choice = data["choices"][0]
+    try:
+        data = response.json()
+        choice = data["choices"][0]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise LLMError(f"模型返回格式异常：{type(exc).__name__}") from exc
     message = choice.get("message") or {}
     raw_content = message.get("content")
     content = "" if raw_content is None else raw_content

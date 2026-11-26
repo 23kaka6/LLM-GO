@@ -52,3 +52,26 @@ def test_prompt_modes_and_correction_text():
     assert len(ascii_msgs) == original_len
     assert retried[-2]["content"] == "MOVE: D4"
     assert "max_tokens" in retried[-1]["content"]
+
+
+def test_tactical_summary_only_included_in_ascii_mode():
+    ascii_msgs = initial_messages(
+        size=19,
+        komi=7.5,
+        to_play="W",
+        mode="ascii_and_history",
+        ascii_board="BOARD",
+        history=[("B", "Q4")],
+        tactical_summary="TACTICAL_FACTS",
+    )
+    history_msgs = initial_messages(
+        size=19,
+        komi=7.5,
+        to_play="W",
+        mode="history_only",
+        ascii_board="BOARD",
+        history=[("B", "Q4")],
+        tactical_summary="TACTICAL_FACTS",
+    )
+    assert "TACTICAL_FACTS" in ascii_msgs[-1]["content"]
+    assert "TACTICAL_FACTS" not in history_msgs[-1]["content"]

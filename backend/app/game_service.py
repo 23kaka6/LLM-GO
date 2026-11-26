@@ -606,6 +606,25 @@ async def resign(db: str, game_id: int) -> dict:
     return await commit_move(db, game_id, actor="human", coord="RESIGN")
 
 
+async def enter_scoring(db: str, game_id: int) -> dict:
+    if _game_lock(game_id).locked():
+        raise GameConflict("模型正在思考，请稍后再进入点目")
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+        if loaded is None:
+            raise GameNotFound()
+        game, _moves, _attempts = loaded
+        if game["status"] != "playing":
+            raise GameConflict("当前状态不能进入点目")
+        try:
+            await conn.execute("UPDATE games SET status = 'scoring' WHERE id = ?", (game_id,))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        return await _present(conn, game_id)
+
+
 def _dead_points(board: Board, dead: list[str]) -> tuple[set[tuple[int, int]], list[str]]:
     points: set[tuple[int, int]] = set()
     canonical: list[str] = []
@@ -712,6 +731,11 @@ def _prompt_messages(game, moves: list[dict], attempts: list[dict], ply: int) ->
         if coord not in {"PASS", "RESIGN"}:
             last = gtp_to_point(coord, game["board_size"])
     to_play = "B" if len(active) % 2 == 0 else "W"
+    tactical = (
+        board.tactical_summary(BLACK if to_play == "B" else WHITE, last)
+        if game["prompt_mode"] == "ascii_and_history"
+        else ""
+    )
     messages = initial_messages(
         size=game["board_size"],
         komi=float(game["komi"]),
@@ -719,6 +743,7 @@ def _prompt_messages(game, moves: list[dict], attempts: list[dict], ply: int) ->
         mode=game["prompt_mode"],
         ascii_board=board.to_ascii(last),
         history=history,
+        tactical_summary=tactical or None,
     )
     failures = [
         attempt
@@ -741,17 +766,23 @@ def _prompt_messages(game, moves: list[dict], attempts: list[dict], ply: int) ->
     return messages
 
 
-def _call_args(game) -> dict:
+def _call_args(game, live_model=None) -> dict:
     snapshot = json.loads(game["model_config_snapshot_json"])
-    extra_raw = snapshot.get("extra_params_json") or "{}"
-    extra = json.loads(extra_raw) if isinstance(extra_raw, str) else dict(extra_raw)
+    use_live = (
+        live_model is not None
+        and not bool(live_model["is_deleted"])
+        and live_model["model_id"] == snapshot["model_id"]
+    )
+    source = live_model if use_live else snapshot
+    extra_raw = source["extra_params_json"] if use_live else (snapshot.get("extra_params_json") or "{}")
+    extra = json.loads(extra_raw or "{}") if isinstance(extra_raw, str) else dict(extra_raw)
     return {
         "base_url": snapshot["base_url"],
         "api_key": snapshot["api_key"],
         "model": snapshot["model_id"],
-        "temperature": snapshot["temperature"],
-        "max_tokens": snapshot["max_tokens"],
-        "timeout_sec": snapshot["timeout_sec"],
+        "temperature": source["temperature"],
+        "max_tokens": source["max_tokens"],
+        "timeout_sec": source["timeout_sec"],
         "extra_params": extra,
     }
 
@@ -916,6 +947,14 @@ async def run_ai_move(
                 return
             async with _connection(db) as conn:
                 loaded = await _load(conn, game_id)
+                live_model = None
+                if loaded is not None:
+                    live_model = await (
+                        await conn.execute(
+                            "SELECT * FROM model_configs WHERE id = ?",
+                            (loaded[0]["model_config_id"],),
+                        )
+                    ).fetchone()
             if loaded is None:
                 raise GameNotFound()
             game, moves, attempts = loaded
@@ -936,7 +975,7 @@ async def run_ai_move(
             messages = _prompt_messages(game, moves, attempts, ply)
             yield {"event": "attempt_start", "data": {"ply": ply, "attempt_index": attempt_index}}
             try:
-                result = await llm.chat(messages=messages, **_call_args(game))
+                result = await llm.chat(messages=messages, **_call_args(game, live_model))
             except LLMError as exc:
                 await _record_attempt(
                     db,

@@ -13,11 +13,17 @@ _TOKEN_RE = re.compile(r"(\S+)")
 _WRAPPER_RE = re.compile(r"^(?:`|\*{1,2})[ \t]*")
 
 _SYSTEM_PROMPT = (
-    "你是围棋对弈模型，使用中国规则。"
-    "GTP 列字母跳过 I（顺序为 A B C D E F G H J K L M N O P Q R S T）。"
-    "禁止自杀。禁止打劫（不得使全局棋形重复）。"
-    "可以先做简短局面分析，但只能在最后一行给出 MOVE: <坐标|PASS|RESIGN>。"
-    "不要只输出裸坐标。"
+    "你是高段位围棋对弈模型，使用中国规则（数子法，含贴目）。\n"
+    "【规则与坐标】\n"
+    "- GTP 列字母跳过 I（顺序：A B C D E F G H J K L M N O P Q R S T），行号 1 在底边、最大行号在顶边。\n"
+    "- 严禁落子在已有棋子（X/O）处、严禁自杀、严禁打劫全局同形重复。\n"
+    "【棋理与决策优先级】\n"
+    "1. 紧急战术：先看「紧气与叫吃情报」，对方 1 气可提关键子或己方 1 气大块被叫吃需救出时优先应对。\n"
+    "2. 局部应对：结合上一手局部视野，回应对方逼近、切断、冲断或点眼，走有棋形价值的扳、粘、虎、拆、夹、做眼；若局部已定型或非急所，果断脱先抢大场。\n"
+    "3. 全局行棋常识：布局与中盘优先金角银边草肚皮（三三/星位/小目、挂角、守角、拆边与中腹要点）；严禁脱离主战场在一路/二路边缘（如 A3、A4、A5）无意义堆子或消极避战；终局无价值点再输出 MOVE: PASS。\n"
+    "【思考与输出要求】\n"
+    "- 系统已提供精确活子坐标、气数情报与局部放大图，请直接利用这些信息决策，不要在思考中逐格清点整盘空点，保持推理简明聚焦，避免耗尽 token。\n"
+    "- 先做 1~2 句简短分析，并必须在最后一行严格输出 MOVE: <坐标|PASS|RESIGN>（不要只输出裸坐标）。"
 )
 
 
@@ -103,6 +109,7 @@ def initial_messages(
     mode: str,
     ascii_board: str,
     history: list[tuple[str, str]],
+    tactical_summary: str | None = None,
 ) -> list[dict]:
     if mode not in {"ascii_and_history", "history_only"}:
         raise ValueError(mode)
@@ -115,6 +122,8 @@ def initial_messages(
     ]
     if mode == "ascii_and_history":
         lines.extend(["当前盘面：", ascii_board])
+        if tactical_summary:
+            lines.extend(["盘面关键情报：", tactical_summary])
     return [
         {"role": "system", "content": _SYSTEM_PROMPT},
         {"role": "user", "content": "\n".join(lines)},
@@ -134,7 +143,9 @@ def append_correction(
         "请重新给出合法着法，并在最后一行输出 MOVE: <坐标|PASS|RESIGN>。",
     ]
     if truncated:
-        lines.append("输出因达到 max_tokens 截断。请缩短推理并尽快输出 MOVE:。")
+        lines.append(
+            "输出因达到 max_tokens 截断。请缩短推理（不要逐格清点棋盘点），仍选择有棋理价值的要点（优先局部战斗或全局大场，切勿为求稳乱下在一二路边缘），并尽快输出 MOVE:。"
+        )
     return [
         *[dict(message) for message in messages],
         {"role": "assistant", "content": assistant_text},
