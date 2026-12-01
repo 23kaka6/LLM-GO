@@ -1,0 +1,1 @@
+"""Chinese-rules Go rules engine package."""
