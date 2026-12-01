@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS games (
     white_score REAL,
     dead_stones_json TEXT,
     has_undo INTEGER NOT NULL DEFAULT 0,
+    thinking_started_at TEXT,
+    players_json TEXT,
     created_at TEXT,
     finished_at TEXT
 );
@@ -85,6 +87,61 @@ async def init_db(path: str) -> None:
     conn = await connect(path)
     try:
         await conn.executescript(SCHEMA)
+        await _migrate(conn)
         await conn.commit()
     finally:
         await conn.close()
+
+
+async def _migrate(conn: aiosqlite.Connection) -> None:
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS api_endpoints (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            api_key TEXT NOT NULL,
+            is_deleted INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    columns = [
+        row[1]
+        for row in await (await conn.execute("PRAGMA table_info(model_configs)")).fetchall()
+    ]
+    if "endpoint_id" not in columns:
+        await conn.execute("ALTER TABLE model_configs ADD COLUMN endpoint_id INTEGER")
+    orphans = await (
+        await conn.execute("SELECT * FROM model_configs WHERE endpoint_id IS NULL")
+    ).fetchall()
+    for row in orphans:
+        cursor = await conn.execute(
+            """
+            INSERT INTO api_endpoints (
+                name, provider, base_url, api_key, is_deleted, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 0, ?, ?)
+            """,
+            (
+                row["name"],
+                row["provider"],
+                row["base_url"],
+                row["api_key"],
+                row["created_at"],
+                row["updated_at"],
+            ),
+        )
+        await conn.execute(
+            "UPDATE model_configs SET endpoint_id = ? WHERE id = ?",
+            (cursor.lastrowid, row["id"]),
+        )
+    game_columns = [
+        row[1]
+        for row in await (await conn.execute("PRAGMA table_info(games)")).fetchall()
+    ]
+    if "thinking_started_at" not in game_columns:
+        await conn.execute("ALTER TABLE games ADD COLUMN thinking_started_at TEXT")
+    if "players_json" not in game_columns:
+        await conn.execute("ALTER TABLE games ADD COLUMN players_json TEXT")

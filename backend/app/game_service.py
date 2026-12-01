@@ -1,8 +1,12 @@
 import asyncio
+import contextlib
 import json
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+
+import anyio
 
 from app.database import connect
 from app.llm_client import LLMError
@@ -17,6 +21,7 @@ _DEFAULT_KOMI = {9: 5.5, 13: 7.5, 19: 7.5}
 _PROMPT_MODES = {"ascii_and_history", "history_only"}
 _TRUNCATION_NOTE = "输出因达到 max_tokens 截断"
 _game_locks: dict[tuple[int, int], asyncio.Lock] = {}
+_thinking_since: dict[int, str] = {}
 
 
 class GameError(Exception):
@@ -162,11 +167,51 @@ def _active(moves: list[dict]) -> list[dict]:
     return [move for move in moves if not move["is_reverted"]]
 
 
-def _to_move(human_color: str, status: str, active_moves: list[dict]) -> str | None:
+def _players(game) -> dict:
+    raw = game["players_json"] if "players_json" in game.keys() else None
+    if raw:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(data, dict) and "black" in data and "white" in data:
+            return data
+    human = str(game["human_color"]).upper()
+    model = {
+        "kind": "model",
+        "model_config_id": game["model_config_id"],
+        "name": game["model_name"],
+        "model_id": game["model_id_snapshot"],
+        "snapshot": json.loads(game["model_config_snapshot_json"]),
+    }
+    person = {"kind": "human", "name": "人类"}
+    if human == "W":
+        return {"black": model, "white": person}
+    return {"black": person, "white": model}
+
+
+def _side_player(game, color: str) -> dict:
+    players = _players(game)
+    return players["black" if color == "B" else "white"]
+
+
+def _side_is_human(game, color: str) -> bool:
+    return _side_player(game, color).get("kind") != "model"
+
+
+def _public_player(player: dict) -> dict:
+    if player.get("kind") != "model":
+        return {"kind": "human", "name": "人类", "model_id": None, "model_config_id": None}
+    return {
+        "kind": "model",
+        "name": player.get("name"),
+        "model_id": player.get("model_id"),
+        "model_config_id": player.get("model_config_id"),
+    }
+
+
+def _to_move(game, status: str, active_moves: list[dict]) -> str | None:
     if status != "playing":
         return None
     color = "B" if len(active_moves) % 2 == 0 else "W"
-    return "human" if color == human_color else "llm"
+    return "human" if _side_is_human(game, color) else "llm"
 
 
 def _stones(board: Board) -> list[dict]:
@@ -218,6 +263,9 @@ def _present_loaded(game_row, moves: list[dict], attempts: list[dict]) -> dict:
         public_moves.append(public)
 
     board = replay_board(moves, game_row["board_size"])
+    to_move = _to_move(game_row, game_row["status"], active)
+    started = game_row["thinking_started_at"] if to_move == "llm" else None
+    players = _players(game_row)
     payload = {
         "id": game_row["id"],
         "model_config_id": game_row["model_config_id"],
@@ -239,7 +287,10 @@ def _present_loaded(game_row, moves: list[dict], attempts: list[dict]) -> dict:
         "created_at": game_row["created_at"],
         "finished_at": game_row["finished_at"],
         "stones": _stones(board),
-        "to_move": _to_move(game_row["human_color"], game_row["status"], active),
+        "to_move": to_move,
+        "thinking_since": started or None,
+        "black_player": _public_player(players["black"]),
+        "white_player": _public_player(players["white"]),
         "moves": public_moves,
         "pending_attempts": pending,
         "stats": summarize_game(moves, attempts, game_row["termination"]),
@@ -287,55 +338,126 @@ async def _present(conn, game_id: int) -> dict:
     return _present_loaded(*loaded)
 
 
-def _validate_create(board_size: int, human_color: str, prompt_mode: str) -> tuple[str, str]:
+def _validate_create(board_size: int, prompt_mode: str) -> str:
     if board_size not in _DEFAULT_KOMI:
         raise GameError("invalid", "棋盘路数只支持 9、13、19")
-    color = human_color.upper()
-    if color not in {"B", "W"}:
-        raise GameError("invalid", "human_color 必须是 B 或 W")
     if prompt_mode not in _PROMPT_MODES:
         raise GameError("invalid", "prompt_mode 必须是 ascii_and_history 或 history_only")
-    return color, prompt_mode
+    return prompt_mode
+
+
+async def _resolve_player(conn, choice: dict | None, legacy_human: bool, legacy_model: dict | None) -> dict:
+    if choice is None:
+        if legacy_human:
+            return {"kind": "human", "name": "人类"}
+        return legacy_model
+    kind = str(choice.get("kind") or "").lower()
+    if kind == "human":
+        return {"kind": "human", "name": "人类"}
+    if kind != "model":
+        raise GameError("invalid", "执棋方只能是 human 或 model")
+    model_id = choice.get("model_config_id")
+    if model_id is None:
+        raise GameError("invalid", "模型一方必须选择一个模型")
+    row = await (
+        await conn.execute(
+            "SELECT * FROM model_configs WHERE id = ? AND is_deleted = 0",
+            (int(model_id),),
+        )
+    ).fetchone()
+    if row is None:
+        raise GameError("not_found", "模型配置不存在")
+    return {
+        "kind": "model",
+        "model_config_id": row["id"],
+        "name": row["name"],
+        "model_id": row["model_id"],
+        "snapshot": dict(row),
+    }
 
 
 async def create_game(
     db: str,
     *,
-    model_config_id: int,
+    model_config_id: int | None,
     board_size: int,
     komi: float | None,
-    human_color: str,
+    human_color: str | None,
     prompt_mode: str,
+    black: dict | None = None,
+    white: dict | None = None,
 ) -> dict:
-    color, mode = _validate_create(board_size, human_color, prompt_mode)
+    mode = _validate_create(board_size, prompt_mode)
     chosen_komi = _DEFAULT_KOMI[board_size] if komi is None else float(komi)
     async with _connection(db) as conn:
-        row = await (
-            await conn.execute(
-                "SELECT * FROM model_configs WHERE id = ? AND is_deleted = 0",
-                (model_config_id,),
-            )
-        ).fetchone()
-        if row is None:
-            raise GameError("not_found", "模型配置不存在")
-        snapshot = json.dumps(dict(row), ensure_ascii=False)
+        if black is None and white is None:
+            if model_config_id is None or not human_color:
+                raise GameError("invalid", "请指定黑白双方")
+            color = human_color.upper()
+            if color not in {"B", "W"}:
+                raise GameError("invalid", "human_color 必须是 B 或 W")
+            row = await (
+                await conn.execute(
+                    "SELECT * FROM model_configs WHERE id = ? AND is_deleted = 0",
+                    (model_config_id,),
+                )
+            ).fetchone()
+            if row is None:
+                raise GameError("not_found", "模型配置不存在")
+            legacy_model = {
+                "kind": "model",
+                "model_config_id": row["id"],
+                "name": row["name"],
+                "model_id": row["model_id"],
+                "snapshot": dict(row),
+            }
+            black_player = await _resolve_player(conn, None, color == "B", legacy_model)
+            white_player = await _resolve_player(conn, None, color == "W", legacy_model)
+        else:
+            if black is None or white is None:
+                raise GameError("invalid", "请同时指定黑方和白方")
+            black_player = await _resolve_player(conn, black, False, None)
+            white_player = await _resolve_player(conn, white, False, None)
+        players = {"black": black_player, "white": white_player}
+        model_sides = [player for player in (black_player, white_player) if player["kind"] == "model"]
+        if model_sides:
+            primary = model_sides[0]
+            stored_model_id = primary["model_config_id"]
+            stored_name = primary["name"]
+            stored_model = primary["model_id"]
+            stored_snapshot = json.dumps(primary["snapshot"], ensure_ascii=False)
+        else:
+            any_model = await (
+                await conn.execute(
+                    "SELECT * FROM model_configs WHERE is_deleted = 0 ORDER BY id LIMIT 1"
+                )
+            ).fetchone()
+            if any_model is None:
+                raise GameError("invalid", "还没有模型配置，暂时不能创建对局")
+            stored_model_id = any_model["id"]
+            stored_name = "人类对局"
+            stored_model = "human"
+            stored_snapshot = json.dumps(dict(any_model), ensure_ascii=False)
+        humans = [color for color, player in (("B", black_player), ("W", white_player)) if player["kind"] == "human"]
+        stored_human = humans[0] if len(humans) == 1 else "B"
         cursor = await conn.execute(
             """
             INSERT INTO games (
                 model_config_id, model_name, model_id_snapshot, model_config_snapshot_json,
                 board_size, komi, human_color, prompt_mode, max_retries,
-                status, has_undo, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, 'playing', 0, ?)
+                status, has_undo, players_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, 'playing', 0, ?, ?)
             """,
             (
-                model_config_id,
-                row["name"],
-                row["model_id"],
-                snapshot,
+                stored_model_id,
+                stored_name,
+                stored_model,
+                stored_snapshot,
                 board_size,
                 chosen_komi,
-                color,
+                stored_human,
                 mode,
+                json.dumps(players, ensure_ascii=False),
                 _now(),
             ),
         )
@@ -345,10 +467,23 @@ async def create_game(
 
 async def get_game(db: str, game_id: int) -> dict:
     async with _connection(db) as conn:
-        loaded = await _load(conn, game_id)
-        if loaded is None:
+        return await _present(conn, game_id)
+
+
+async def delete_game(db: str, game_id: int) -> None:
+    await cancel_live_turn(game_id)
+    async with _connection(db) as conn:
+        row = await _fetch_game(conn, game_id)
+        if row is None:
             raise GameNotFound()
-        return _present_loaded(*loaded)
+        try:
+            await conn.execute("DELETE FROM llm_attempts WHERE game_id = ?", (game_id,))
+            await conn.execute("DELETE FROM moves WHERE game_id = ?", (game_id,))
+            await conn.execute("DELETE FROM games WHERE id = ?", (game_id,))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
 
 
 async def list_games(
@@ -366,8 +501,14 @@ async def list_games(
     clauses = ["1 = 1"]
     args: list[object] = []
     if model_config_id is not None:
-        clauses.append("model_config_id = ?")
-        args.append(model_config_id)
+        clauses.append(
+            """(
+                model_config_id = ?
+                OR json_extract(players_json, '$.black.model_config_id') = ?
+                OR json_extract(players_json, '$.white.model_config_id') = ?
+            )"""
+        )
+        args.extend([model_config_id, model_config_id, model_config_id])
     if board_size is not None:
         clauses.append("board_size = ?")
         args.append(board_size)
@@ -462,10 +603,10 @@ async def commit_move(
 
         active = _active(moves)
         side = "B" if len(active) % 2 == 0 else "W"
-        expected_actor = "human" if side == game["human_color"] else "llm"
-        human_resign = canon == "RESIGN" and actor == "human"
-        if human_resign:
-            move_color = game["human_color"]
+        expected_actor = "human" if _side_is_human(game, side) else "llm"
+        humans = [color for color in ("B", "W") if _side_is_human(game, color)]
+        if canon == "RESIGN" and actor == "human" and len(humans) == 1:
+            move_color = humans[0]
         else:
             if actor != expected_actor:
                 raise GameConflict("还没轮到你落子")
@@ -502,12 +643,8 @@ async def commit_move(
             for attempt in attempts or []:
                 await _insert_attempt(conn, game_id, ply, attempt, now)
             if canon == "RESIGN":
-                if actor == "human":
-                    winner = _opponent(game["human_color"])
-                    termination = "resign_human"
-                else:
-                    winner = game["human_color"]
-                    termination = "resign_llm"
+                winner = _opponent(move_color)
+                termination = "resign_human" if actor == "human" else "resign_llm"
                 await conn.execute(
                     """
                     UPDATE games
@@ -700,6 +837,47 @@ async def score_confirm(db: str, game_id: int, dead: list[str]) -> dict:
         return await _present(conn, game_id)
 
 
+async def situation(db: str, game_id: int) -> dict:
+    """KataGo's estimate of the current position, plus a plain area count."""
+    from app.katago_gtp import KataGoError, engine, katago_available
+
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+    if loaded is None:
+        raise GameNotFound()
+    game, moves, _attempts = loaded
+    active = _active(moves)
+    size = int(game["board_size"])
+    komi = float(game["komi"])
+    counted = replay_board(moves, size).score(set(), komi)
+    payload = {
+        "move_number": len(active),
+        "to_play": "B" if len(active) % 2 == 0 else "W",
+        "black_area": counted.black,
+        "white_area": counted.white,
+        "source": "count",
+        "black_win_rate": None,
+        "black_lead": round(counted.black - counted.white, 2),
+        "ownership": None,
+        "note": None,
+    }
+    if not katago_available():
+        payload["note"] = "KataGo 不可用，只按当前盘面数子，没有判断死活"
+        return payload
+    played = [
+        (move["color"], move["coord"])
+        for move in active
+        if str(move["coord"]).strip().upper() != "RESIGN"
+    ]
+    try:
+        estimate = await engine().evaluate(size=size, komi=komi, moves=played)
+    except KataGoError as exc:
+        payload["note"] = f"KataGo 估计失败：{exc}。只按当前盘面数子，没有判断死活"
+        return payload
+    payload.update(source="katago", **estimate)
+    return payload
+
+
 def _game_lock(game_id: int) -> asyncio.Lock:
     loop = asyncio.get_running_loop()
     key = (int(game_id), id(loop))
@@ -766,25 +944,57 @@ def _prompt_messages(game, moves: list[dict], attempts: list[dict], ply: int) ->
     return messages
 
 
-def _call_args(game, live_model=None) -> dict:
-    snapshot = json.loads(game["model_config_snapshot_json"])
-    use_live = (
-        live_model is not None
-        and not bool(live_model["is_deleted"])
-        and live_model["model_id"] == snapshot["model_id"]
-    )
-    source = live_model if use_live else snapshot
-    extra_raw = source["extra_params_json"] if use_live else (snapshot.get("extra_params_json") or "{}")
-    extra = json.loads(extra_raw or "{}") if isinstance(extra_raw, str) else dict(extra_raw)
+def _call_args(game, live_model=None, snapshot: dict | None = None, api_key: str | None = None) -> dict:
+    """Keep the model chosen at creation. A replaced API key is read live."""
+    del live_model
+    if snapshot is None:
+        snapshot = json.loads(game["model_config_snapshot_json"])
+    extra_raw = snapshot.get("extra_params_json") or "{}"
+    extra = json.loads(extra_raw or "{}") if isinstance(extra_raw, str) else dict(extra_raw or {})
     return {
-        "base_url": snapshot["base_url"],
-        "api_key": snapshot["api_key"],
-        "model": snapshot["model_id"],
-        "temperature": source["temperature"],
-        "max_tokens": source["max_tokens"],
-        "timeout_sec": source["timeout_sec"],
+        "base_url": str(snapshot["base_url"]).strip(),
+        "api_key": api_key or snapshot["api_key"],
+        "model": str(snapshot["model_id"]).strip(),
+        "temperature": snapshot["temperature"],
+        "max_tokens": snapshot["max_tokens"],
+        "timeout_sec": snapshot["timeout_sec"],
         "extra_params": extra,
     }
+
+
+async def _current_api_key(db: str, player: dict | None) -> str | None:
+    if not isinstance(player, dict) or player.get("kind") == "human":
+        return None
+    snapshot = player.get("snapshot") if isinstance(player.get("snapshot"), dict) else {}
+    raw_id = player.get("model_config_id", snapshot.get("id"))
+    try:
+        config_id = int(raw_id)
+    except (TypeError, ValueError):
+        return None
+    async with _connection(db) as conn:
+        row = await (
+            await conn.execute(
+                "SELECT api_key FROM model_configs WHERE id = ?",
+                (config_id,),
+            )
+        ).fetchone()
+        if row is None:
+            model_id = player.get("model_id") or snapshot.get("model_id")
+            if model_id:
+                row = await (
+                    await conn.execute(
+                        """
+                        SELECT api_key FROM model_configs
+                        WHERE model_id = ? AND is_deleted = 0
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (str(model_id),),
+                    )
+                ).fetchone()
+    if row is None:
+        return None
+    key = row["api_key"]
+    return key if isinstance(key, str) and key.strip() else None
 
 
 def _classify_result(result, size: int, board: Board, color: str) -> dict:
@@ -895,6 +1105,13 @@ async def _forfeit_illegal(db: str, game_id: int, winner: str) -> None:
             raise
 
 
+def _pending_api_detail(state: dict) -> str | None:
+    for attempt in reversed(state.get("pending_attempts") or []):
+        if attempt.get("error_type") == "api_error":
+            return attempt.get("error_detail") or "模型请求失败"
+    return None
+
+
 def _game_over_event(state: dict) -> dict:
     return {
         "event": "game_over",
@@ -931,30 +1148,45 @@ async def run_ai_move(
 
     The api_error row keeps the attempt_index already chosen for that request, so
     the next call resumes on the same index. A disconnect checked before a request
-    leaves the game playing. A held per-game lock does not start another inference.
+    leaves the game playing. A second caller waits for the in-flight turn: it
+    reports that result when the turn finishes, and only calls the model if the
+    first request released the lock without a move or a stored API error.
     """
     lock = _game_lock(game_id)
-    if lock.locked():
+    following = lock.locked()
+    if following:
+        async with _connection(db) as conn:
+            loaded = await _load(conn, game_id)
+        if loaded is None:
+            raise GameNotFound()
+        game, moves, attempts = loaded
+        ply = len(_active(moves)) + 1
         yield {
-            "event": "api_error",
-            "data": {"message": "模型正在思考这一手", "retryable": True},
+            "event": "attempt_start",
+            "data": {"ply": ply, "attempt_index": _next_rule_index(attempts, ply)},
         }
-        return
     await lock.acquire()
     try:
+        if following:
+            state = await get_game(db, game_id)
+            if state["status"] != "playing" or state["to_move"] != "llm":
+                if state["moves"]:
+                    yield _move_committed_event(state)
+                if state["status"] == "finished":
+                    yield _game_over_event(state)
+                return
+            api_detail = _pending_api_detail(state)
+            if api_detail is not None:
+                yield {
+                    "event": "api_error",
+                    "data": {"message": api_detail, "retryable": True},
+                }
+                return
         while True:
             if is_disconnected():
                 return
             async with _connection(db) as conn:
                 loaded = await _load(conn, game_id)
-                live_model = None
-                if loaded is not None:
-                    live_model = await (
-                        await conn.execute(
-                            "SELECT * FROM model_configs WHERE id = ?",
-                            (loaded[0]["model_config_id"],),
-                        )
-                    ).fetchone()
             if loaded is None:
                 raise GameNotFound()
             game, moves, attempts = loaded
@@ -962,20 +1194,29 @@ async def run_ai_move(
                 raise GameConflict("当前不能落子")
             active = _active(moves)
             side = "B" if len(active) % 2 == 0 else "W"
-            if side == game["human_color"]:
+            if _side_is_human(game, side):
                 raise GameConflict("还没轮到模型落子")
+            player = _side_player(game, side)
+            snapshot = player.get("snapshot")
             ply = len(active) + 1
             attempt_index = _next_rule_index(attempts, ply)
             max_retries = int(game["max_retries"])
             if attempt_index > max_retries:
-                await _forfeit_illegal(db, game_id, game["human_color"])
+                await _forfeit_illegal(db, game_id, _opponent(side))
                 yield _game_over_event(await get_game(db, game_id))
                 return
 
             messages = _prompt_messages(game, moves, attempts, ply)
             yield {"event": "attempt_start", "data": {"ply": ply, "attempt_index": attempt_index}}
             try:
-                result = await llm.chat(messages=messages, **_call_args(game, live_model))
+                result = await llm.chat(
+                    messages=messages,
+                    **_call_args(
+                        game,
+                        snapshot=snapshot,
+                        api_key=await _current_api_key(db, player),
+                    ),
+                )
             except LLMError as exc:
                 await _record_attempt(
                     db,
@@ -998,6 +1239,7 @@ async def run_ai_move(
             outcome = _classify_result(result, game["board_size"], board, side)
             attempt = _attempt_payload(attempt_index, messages, result=result, outcome=outcome)
             if outcome["legal"]:
+                await _store_thinking_since(db, game_id, None)
                 state = await commit_move(
                     db,
                     game_id,
@@ -1024,11 +1266,216 @@ async def run_ai_move(
                 },
             }
             if attempt_index >= max_retries:
-                await _forfeit_illegal(db, game_id, game["human_color"])
+                await _forfeit_illegal(db, game_id, _opponent(side))
                 yield _game_over_event(await get_game(db, game_id))
                 return
     finally:
         lock.release()
+
+
+class _LiveTurn:
+    def __init__(self, game_id: int, started_at: str) -> None:
+        self.game_id = game_id
+        self.started_at = started_at
+        self.events: list[dict] = []
+        self.subscribers: list[asyncio.Queue] = []
+        self.finished = False
+        self.lock = asyncio.Lock()
+        self.task: asyncio.Task | None = None
+
+
+_live_turns: dict[int, _LiveTurn] = {}
+_live_guard = asyncio.Lock()
+
+
+def _stamp_turn(turn: _LiveTurn, event: dict) -> dict:
+    if event.get("event") == "attempt_start" and isinstance(event.get("data"), dict):
+        event["data"] = {**event["data"], "started_at": turn.started_at}
+    return event
+
+
+async def _publish_turn(turn: _LiveTurn, event: dict | None) -> None:
+    async with turn.lock:
+        if event is not None:
+            _stamp_turn(turn, event)
+            turn.events.append(event)
+        else:
+            turn.finished = True
+        targets = list(turn.subscribers)
+        if event is None:
+            turn.subscribers.clear()
+    for queue in targets:
+        queue.put_nowait(event)
+
+
+async def _saved_thinking_since(db: str, game_id: int) -> str | None:
+    async with _connection(db) as conn:
+        row = await (
+            await conn.execute(
+                "SELECT thinking_started_at FROM games WHERE id = ?",
+                (game_id,),
+            )
+        ).fetchone()
+    if row is None:
+        return None
+    value = row["thinking_started_at"]
+    return str(value) if value else None
+
+
+async def _store_thinking_since(db: str, game_id: int, started_at: str | None) -> None:
+    async with _connection(db) as conn:
+        await conn.execute(
+            "UPDATE games SET thinking_started_at = ? WHERE id = ?",
+            (started_at, game_id),
+        )
+        await conn.commit()
+
+
+def _is_katago(game) -> bool:
+    raw = game["model_config_snapshot_json"]
+    snapshot = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+    return str(snapshot.get("provider", "")).lower() == "katago"
+
+
+async def run_katago_move(db: str, game_id: int) -> AsyncIterator[dict]:
+    """Ask the local KataGo process for one move and commit it."""
+    from app.katago_gtp import KataGoError, engine
+
+    async with _connection(db) as conn:
+        loaded = await _load(conn, game_id)
+    if loaded is None:
+        raise GameNotFound()
+    game, moves, _attempts = loaded
+    if game["status"] != "playing":
+        raise GameConflict("当前不能落子")
+    active = _active(moves)
+    side = "B" if len(active) % 2 == 0 else "W"
+    if _side_is_human(game, side):
+        raise GameConflict("还没轮到模型落子")
+    ply = len(active) + 1
+    yield {"event": "attempt_start", "data": {"ply": ply, "attempt_index": 0}}
+    started = time.perf_counter()
+    try:
+        coord = await engine().generate_move(
+            size=int(game["board_size"]),
+            komi=float(game["komi"]),
+            moves=[(move["color"], move["coord"]) for move in active],
+            to_play=side,
+        )
+    except KataGoError as exc:
+        raise GameError("api_error", str(exc)) from exc
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    await _store_thinking_since(db, game_id, None)
+    state = await commit_move(
+        db,
+        game_id,
+        actor="llm",
+        coord=coord,
+        attempts=[
+            {
+                "attempt_index": 0,
+                "prompt_messages": [],
+                "raw_content": f"MOVE: {coord}",
+                "reasoning_content": None,
+                "finish_reason": "stop",
+                "parsed_coord": coord,
+                "is_valid": True,
+                "error_type": None,
+                "error_detail": None,
+                "latency_ms": latency_ms,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+            }
+        ],
+    )
+    yield _move_committed_event(state)
+    if state["status"] == "finished":
+        yield _game_over_event(state)
+
+
+async def _drive_turn(db: str, game_id: int, llm, turn: _LiveTurn) -> None:
+    with anyio.CancelScope(shield=True):
+        try:
+            async with _connection(db) as conn:
+                loaded = await _load(conn, game_id)
+            if loaded is not None:
+                game, moves, _attempts = loaded
+                active = _active(moves)
+                side = "B" if len(active) % 2 == 0 else "W"
+                player = _side_player(game, side)
+                provider = ""
+                if player.get("kind") == "model":
+                    provider = str((player.get("snapshot") or {}).get("provider", "")).lower()
+                stream = run_katago_move(db, game_id) if provider == "katago" else run_ai_move(db, game_id, llm, lambda: False)
+            else:
+                stream = run_ai_move(db, game_id, llm, lambda: False)
+            async for event in stream:
+                await _publish_turn(turn, event)
+        except Exception as exc:
+            await _publish_turn(
+                turn,
+                {"event": "api_error", "data": {"message": str(exc), "retryable": True}},
+            )
+        finally:
+            _thinking_since.pop(game_id, None)
+            await _store_thinking_since(db, game_id, None)
+            await _publish_turn(turn, None)
+            async with _live_guard:
+                if _live_turns.get(game_id) is turn:
+                    _live_turns.pop(game_id, None)
+
+
+async def _ensure_turn(db: str, game_id: int, llm) -> _LiveTurn:
+    async with _live_guard:
+        current = _live_turns.get(game_id)
+        if current is not None and not current.finished:
+            return current
+        started = await _saved_thinking_since(db, game_id) or _now()
+        await _store_thinking_since(db, game_id, started)
+        turn = _LiveTurn(game_id, started)
+        _live_turns[game_id] = turn
+        _thinking_since[game_id] = started
+        turn.task = asyncio.create_task(_drive_turn(db, game_id, llm, turn))
+        return turn
+
+
+async def cancel_live_turn(game_id: int) -> None:
+    async with _live_guard:
+        turn = _live_turns.get(game_id)
+        task = turn.task if turn is not None else None
+    if task is None:
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def subscribe_ai_move(
+    db: str,
+    game_id: int,
+    llm,
+    is_disconnected: Callable[[], bool],
+) -> AsyncIterator[dict]:
+    """Follow the game's model turn. Closing this stream does not stop the model."""
+    turn = await _ensure_turn(db, game_id, llm)
+    queue: asyncio.Queue = asyncio.Queue()
+    async with turn.lock:
+        for event in turn.events:
+            queue.put_nowait(event)
+        if turn.finished:
+            queue.put_nowait(None)
+        else:
+            turn.subscribers.append(queue)
+    try:
+        while not is_disconnected():
+            event = await queue.get()
+            if event is None:
+                return
+            yield event
+    finally:
+        async with turn.lock:
+            if queue in turn.subscribers:
+                turn.subscribers.remove(queue)
 
 
 def _model_color(human_color: str) -> str:
@@ -1278,11 +1725,25 @@ def _dashboard_row(model_config_id: int, model_id_snapshot: str | None, items: l
     forfeit_illegal = 0
     latest_name = None
     latest_id = -1
-    for game, moves, attempts in items:
+    for item in items:
+        if len(item) == 4:
+            game, moves, attempts, model_color = item
+        else:
+            game, moves, attempts = item
+            model_color = _model_color(game["human_color"])
         if game["id"] >= latest_id:
             latest_id = game["id"]
-            latest_name = game["model_name"]
-        measured = measure_game(moves, attempts, game["termination"])
+            latest_name = _side_player(game, model_color).get("name") or game["model_name"]
+        model_moves = [move for move in moves if move.get("color") == model_color]
+        model_attempts = [
+            attempt
+            for attempt in attempts
+            if (int(attempt.get("ply") or 0) % 2 == 1) == (model_color == "B")
+        ]
+        termination = game["termination"]
+        if termination == "forfeit_illegal" and game["winner"] == model_color:
+            termination = None
+        measured = measure_game(model_moves, model_attempts, termination)
         for name in RULE_ERROR_TYPES:
             violations[name] += measured["violations_by_type"][name]
         decision_count += measured["decision_count"]
@@ -1293,12 +1754,12 @@ def _dashboard_row(model_config_id: int, model_id_snapshot: str | None, items: l
         if game["status"] != "finished":
             continue
         finished_count += 1
-        if game["termination"] == "forfeit_illegal":
+        if game["termination"] == "forfeit_illegal" and game["winner"] != model_color:
             forfeit_illegal += 1
             losses += 1
         elif game["winner"] == "draw":
             draws += 1
-        elif game["winner"] == _model_color(game["human_color"]):
+        elif game["winner"] == model_color:
             wins += 1
         else:
             losses += 1
@@ -1353,8 +1814,12 @@ async def dashboard(
             if loaded is None:
                 continue
             game, moves, attempts = loaded
-            key = (game["model_config_id"], game["model_id_snapshot"])
-            grouped.setdefault(key, []).append((game, moves, attempts))
+            players = _players(game)
+            for color, player in (("B", players["black"]), ("W", players["white"])):
+                if player.get("kind") != "model":
+                    continue
+                key = (player.get("model_config_id"), player.get("model_id"))
+                grouped.setdefault(key, []).append((game, moves, attempts, color))
     result = [
         _dashboard_row(config_id, model_id, items)
         for (config_id, model_id), items in grouped.items()
@@ -1371,11 +1836,9 @@ async def export_sgf(db: str, game_id: int) -> str:
         game, moves, _attempts = loaded
     active = [move for move in moves if not move["is_reverted"]]
     active.sort(key=lambda move: (move["ply"], move["id"]))
-    model_name = game["model_name"] or "Model"
-    if game["human_color"] == "B":
-        black_name, white_name = "Human", model_name
-    else:
-        black_name, white_name = model_name, "Human"
+    players = _players(game)
+    black_name = "Human" if players["black"].get("kind") != "model" else (players["black"].get("name") or "Model")
+    white_name = "Human" if players["white"].get("kind") != "model" else (players["white"].get("name") or "Model")
     created = game["created_at"] or ""
     return moves_to_sgf(
         size=game["board_size"],

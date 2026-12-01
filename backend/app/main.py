@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.database import init_db
 from app.game_service import GameError
-from app.llm_client import chat
+from app.llm_client import chat_allowing_direct
 from go_engine.board import IllegalMove
 
 DEFAULT_DATABASE = Path(__file__).resolve().parents[1] / "data" / "llmgo.db"
@@ -22,6 +22,9 @@ async def get_db() -> str:
     DEFAULT_DATABASE.parent.mkdir(parents=True, exist_ok=True)
     path = str(DEFAULT_DATABASE)
     await init_db(path)
+    from app.katago_gtp import ensure_katago_opponent
+
+    await ensure_katago_opponent(path)
     return path
 
 
@@ -40,10 +43,13 @@ def llm_http_client() -> httpx.AsyncClient:
     )
 
 
+def _direct_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(trust_env=False)
+
+
 class LiveLLM:
     async def chat(self, **kwargs):
-        async with llm_http_client() as client:
-            return await chat(client, **kwargs)
+        return await chat_allowing_direct(llm_http_client, _direct_http_client, **kwargs)
 
 
 def get_llm() -> LiveLLM:
@@ -66,7 +72,7 @@ def raise_mapped(exc: Exception) -> None:
 
 
 def create_app() -> FastAPI:
-    from app.routers import dashboard, games, models
+    from app.routers import dashboard, endpoints, games, models
 
     application = FastAPI()
     application.add_middleware(
@@ -77,6 +83,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     application.include_router(models.router)
+    application.include_router(endpoints.router)
     application.include_router(games.router)
     application.include_router(dashboard.router)
     if FRONTEND_DIST.is_dir():

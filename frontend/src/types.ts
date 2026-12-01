@@ -1,5 +1,6 @@
 export type ModelConfig = {
   id: number;
+  endpoint_id?: number | null;
   name: string;
   provider: string;
   base_url: string;
@@ -11,6 +12,15 @@ export type ModelConfig = {
   extra_params: Record<string, unknown> | null;
   created_at?: string;
   updated_at?: string;
+};
+
+export type ApiEndpoint = {
+  id: number;
+  name: string;
+  provider: string;
+  base_url: string;
+  api_key_masked: string;
+  models: ModelConfig[];
 };
 
 export type ModelCreateInput = {
@@ -142,17 +152,22 @@ export type GameState = {
   dead_stones: string[];
   stones: Array<{ coord: string; color: StoneColor }>;
   to_move: "human" | "llm" | null;
+  thinking_since?: string | null;
+  black_player?: { kind: "human" | "model"; name: string | null; model_id: string | null; model_config_id: number | null };
+  white_player?: { kind: "human" | "model"; name: string | null; model_id: string | null; model_config_id: number | null };
   moves: GameMove[];
   pending_attempts: GameAttempt[];
   stats: GameStats;
 };
 
 export type GameCreateInput = {
-  model_config_id: number;
+  model_config_id?: number;
   board_size: BoardSize;
   komi?: number | null;
-  human_color: StoneColor;
+  human_color?: StoneColor;
   prompt_mode: PromptMode;
+  black?: { kind: "human" | "model"; model_config_id?: number };
+  white?: { kind: "human" | "model"; model_config_id?: number };
 };
 
 export type ScorePreview = {
@@ -163,9 +178,22 @@ export type ScorePreview = {
   dead: string[];
 };
 
+export type Situation = {
+  move_number: number;
+  to_play: "B" | "W";
+  black_area: number;
+  white_area: number;
+  source: "katago" | "count";
+  black_win_rate: number | null;
+  black_lead: number;
+  ownership: Record<string, number> | null;
+  note: string | null;
+};
+
 export type AttemptStartData = {
   ply: number;
   attempt_index: number;
+  started_at?: string;
 };
 
 export type AttemptFailedData = {

@@ -9,12 +9,14 @@ import type {
   GameListResponse,
   GameOverData,
   GameState,
+  ApiEndpoint,
   ModelConfig,
   ModelCreateInput,
   ModelTestResult,
   ModelUpdateInput,
   MoveCommittedData,
   ScorePreview,
+  Situation,
 } from "../types";
 
 const API = "/api";
@@ -208,6 +210,31 @@ export const api = {
         })}`,
       ),
   },
+  endpoints: {
+    list: () => request<ApiEndpoint[]>("/endpoints"),
+    create: (body: { name: string; provider: string; base_url: string; api_key: string }) =>
+      request<ApiEndpoint>("/endpoints", jsonBody(body)),
+    update: (
+      id: number,
+      body: { name?: string; provider?: string; base_url?: string; api_key?: string },
+    ) =>
+      request<ApiEndpoint>(`/endpoints/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    remove: (id: number) => request<void>(`/endpoints/${id}`, { method: "DELETE" }),
+    addModel: (
+      id: number,
+      body: {
+        name: string;
+        model_id: string;
+        temperature?: number;
+        max_tokens?: number;
+        timeout_sec?: number;
+      },
+    ) => request<ModelConfig>(`/endpoints/${id}/models`, jsonBody(body)),
+  },
   models: {
     list: () => request<ModelConfig[]>("/models"),
     create: (body: ModelCreateInput) =>
@@ -241,6 +268,7 @@ export const api = {
       ),
     create: (body: GameCreateInput) => request<GameState>("/games", jsonBody(body)),
     get: (id: number) => request<GameState>(`/games/${id}`),
+    remove: (id: number) => request<void>(`/games/${id}`, { method: "DELETE" }),
     humanMove: (id: number, coord: string) =>
       request<GameState>(`/games/${id}/human-move`, jsonBody({ coord })),
     undo: (id: number) => request<GameState>(`/games/${id}/undo`, { method: "POST" }),
@@ -252,6 +280,7 @@ export const api = {
     scoreConfirm: (id: number, dead: string[]) =>
       request<GameState>(`/games/${id}/score-confirm`, jsonBody({ dead })),
     resume: (id: number) => request<GameState>(`/games/${id}/resume`, { method: "POST" }),
+    situation: (id: number) => request<Situation>(`/games/${id}/situation`),
     aiMove: async (id: number, handlers: SseHandlers, signal?: AbortSignal) => {
       const response = await fetch(`${API}/games/${id}/ai-move`, {
         method: "POST",

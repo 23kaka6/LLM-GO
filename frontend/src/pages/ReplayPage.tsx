@@ -3,7 +3,9 @@ import { Link, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
 import GoBoard from "../components/GoBoard";
+import { matchup } from "../lib/matchup";
 import { lastBoardCoord, replayStones, visiblePrefix } from "../lib/replay";
+import { resultText } from "../lib/result";
 import type { BoardSize, GameAttempt, GameMove, GameState } from "../types";
 
 const btn =
@@ -51,13 +53,6 @@ function PromptBlock({ messages }: { messages: GameAttempt["prompt_messages"] })
       ))}
     </div>
   );
-}
-
-function winnerText(winner: GameState["winner"]): string {
-  if (winner === "B") return "黑胜";
-  if (winner === "W") return "白胜";
-  if (winner === "draw") return "和棋";
-  return "未分胜负";
 }
 
 function terminationLabel(term: GameState["termination"]): string {
@@ -236,10 +231,10 @@ export default function ReplayPage() {
             复盘 · 对局 #{game.id}
           </h1>
           <p className="text-sm text-gray-600 dark:text-gray-400">
-            {game.model_name} · {game.board_size} 路 · 第 {cursor} / {maxCursor} 手
+            {matchup(game)} · {game.board_size} 路 · 第 {cursor} / {maxCursor} 手
           </p>
           <p className="text-sm text-[var(--text-h)]">
-            结果 {winnerText(game.winner)} · 终局 {terminationLabel(game.termination)}
+            结果 {resultText(game)} · 终局 {terminationLabel(game.termination)}
             {game.black_score != null && game.white_score != null
               ? ` · 黑 ${game.black_score} / 白 ${game.white_score}`
               : ""}

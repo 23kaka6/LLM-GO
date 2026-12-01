@@ -26,11 +26,11 @@ const btn =
   "inline-flex items-center justify-center rounded-lg border px-3 py-2 text-sm font-medium";
 
 const STACK_COLORS: Record<(typeof RULE_ERROR_ORDER)[number], string> = {
-  format_error: "#6366f1",
-  out_of_bounds: "#f59e0b",
-  occupied: "#ef4444",
-  suicide: "#8b5cf6",
-  ko_violation: "#14b8a6",
+  format_error: "#9c3b2e",
+  out_of_bounds: "#c4893a",
+  occupied: "#6b4f3a",
+  suicide: "#3f6b58",
+  ko_violation: "#8a6232",
 };
 
 function modelLabel(row: DashboardRow): string {
@@ -133,7 +133,7 @@ export default function DashboardPage() {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold text-[var(--text-h)]">多模型看板</h1>
-          <p className="text-sm text-gray-600 dark:text-gray-400">
+          <p className="text-sm opacity-75">
             按模型汇总胜率、首次合法率、犯错分布与耗时
           </p>
         </div>

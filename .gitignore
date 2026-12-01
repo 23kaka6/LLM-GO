@@ -4,3 +4,26 @@ __pycache__/
 backend/data/*.db
 frontend/node_modules/
 frontend/dist/
+
+# KataGo 运行时产物
+third_party/katago/gtp_logs/
+third_party/katago/katago_ov_cache/
+
+# KataGo 引擎、模型与发布包体积较大，按 README 下载，不提交到仓库
+third_party/katago/*.exe
+third_party/katago/*.dll
+third_party/katago/cache.json
+third_party/katago/models/*.bin.gz
+third_party/katago/packages/*.zip
+
+# 本地测试代码与临时产物（不入库）
+backend/tests/
+backend/data/
+.pytest_cache/
+*.log
+frontend/src/**/*.test.ts
+
+# 编程 agent 残留（不入库）
+.superpowers/
+docs/plans/
+docs/specs/

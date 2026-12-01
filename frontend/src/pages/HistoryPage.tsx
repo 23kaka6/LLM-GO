@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api, gameExportUrl } from "../api/client";
+import { matchup } from "../lib/matchup";
+import { resultText } from "../lib/result";
 import type { BoardSize, GameState, ModelConfig, PromptMode } from "../types";
 
 const PAGE_SIZE = 20;
@@ -31,10 +33,7 @@ function statusLabel(status: GameState["status"]): string {
 }
 
 function winnerText(game: GameState): string {
-  if (game.winner === "B") return "黑胜";
-  if (game.winner === "W") return "白胜";
-  if (game.winner === "draw") return "和棋";
-  return "—";
+  return game.status === "finished" ? resultText(game) : "—";
 }
 
 export default function HistoryPage() {
@@ -81,6 +80,21 @@ export default function HistoryPage() {
     void load();
   }, [load]);
 
+  const removeGame = async (game: GameState) => {
+    const ok = window.confirm(`删除第 ${game.id} 局（${matchup(game)}）？棋谱和模型记录会一起去掉，不能恢复。`);
+    if (!ok) return;
+    setError(null);
+    try {
+      await api.games.remove(game.id);
+      if (items.length === 1 && offset > 0) {
+        setOffset((value) => Math.max(0, value - PAGE_SIZE));
+      } else {
+        await load();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "删除失败");
+    }
+  };
   const page = Math.floor(offset / PAGE_SIZE) + 1;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
@@ -89,7 +103,7 @@ export default function HistoryPage() {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold text-[var(--text-h)]">对局历史</h1>
-          <p className="text-sm text-gray-600 dark:text-gray-400">共 {total} 局</p>
+          <p className="text-sm opacity-75">共 {total} 局</p>
         </div>
         <Link to="/" className={`${btn} border-[var(--border)] text-[var(--text-h)]`}>
           返回首页
@@ -187,7 +201,7 @@ export default function HistoryPage() {
           <thead className="border-b border-[var(--border)] bg-[var(--accent-bg)]/40">
             <tr>
               <th className="px-3 py-2 font-medium">编号</th>
-              <th className="px-3 py-2 font-medium">模型</th>
+              <th className="px-3 py-2 font-medium">双方</th>
               <th className="px-3 py-2 font-medium">路数</th>
               <th className="px-3 py-2 font-medium">提示</th>
               <th className="px-3 py-2 font-medium">状态</th>
@@ -214,7 +228,7 @@ export default function HistoryPage() {
               items.map((game) => (
                 <tr key={game.id} className="border-t border-[var(--border)]">
                   <td className="px-3 py-2">{game.id}</td>
-                  <td className="px-3 py-2">{game.model_name}</td>
+                  <td className="px-3 py-2">{matchup(game)}</td>
                   <td className="px-3 py-2">{game.board_size}</td>
                   <td className="px-3 py-2">{promptLabel(game.prompt_mode)}</td>
                   <td className="px-3 py-2">{statusLabel(game.status)}</td>
@@ -223,9 +237,17 @@ export default function HistoryPage() {
                   <td className="px-3 py-2">{game.has_undo ? "是" : "否"}</td>
                   <td className="px-3 py-2">
                     <div className="flex flex-wrap gap-2">
+                      {game.status !== "finished" ? (
+                        <Link
+                          to={`/play/${game.id}`}
+                          className={`${btn} border-[var(--accent-border)] bg-[var(--accent)] text-white`}
+                        >
+                          继续
+                        </Link>
+                      ) : null}
                       <Link
                         to={`/replay/${game.id}`}
-                        className={`${btn} border-[var(--accent-border)] bg-[var(--accent)] text-white`}
+                        className={`${btn} border-[var(--border)] text-[var(--text-h)]`}
                       >
                         复盘
                       </Link>
@@ -241,6 +263,13 @@ export default function HistoryPage() {
                       >
                         JSONL
                       </a>
+                      <button
+                        type="button"
+                        className={`${btn} border-red-300/70 text-red-700 dark:text-red-300`}
+                        onClick={() => void removeGame(game)}
+                      >
+                        删除
+                      </button>
                     </div>
                   </td>
                 </tr>

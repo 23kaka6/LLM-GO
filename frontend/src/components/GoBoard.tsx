@@ -38,6 +38,7 @@ export type GoBoardProps = {
   onPlace?: (coord: string) => void;
   onToggleDead?: (coord: string) => void;
   className?: string;
+  fit?: boolean;
 };
 
 function columnLabel(col: number): string {
@@ -57,6 +58,7 @@ export default function GoBoard({
   onPlace,
   onToggleDead,
   className,
+  fit = false,
 }: GoBoardProps) {
   const [hoverCoord, setHoverCoord] = useState<string | null>(null);
 
@@ -311,7 +313,15 @@ export default function GoBoard({
       aria-label={`${size}路围棋棋盘`}
       viewBox={`0 0 ${dimension} ${dimension}`}
       className={className}
-      style={{ maxWidth: "100%", height: "auto", touchAction: "none" }}
+      style={{
+        display: "block",
+        width: fit ? "min(100cqw, 100cqh)" : "min(100%, 36rem, calc(100svh - 14rem))",
+        height: "auto",
+        maxWidth: "100%",
+        maxHeight: "100%",
+        marginInline: "auto",
+        touchAction: "none",
+      }}
       onMouseLeave={() => setHoverCoord(null)}
       onMouseMove={(event) => {
         const rect = event.currentTarget.getBoundingClientRect();

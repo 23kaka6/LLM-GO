@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api } from "../api/client";
-import type { BoardSize, GameState, ModelConfig, PromptMode, StoneColor } from "../types";
+import type { ApiEndpoint, BoardSize, GameState, PromptMode } from "../types";
 
 const DEFAULT_KOMI: Record<BoardSize, number> = { 9: 5.5, 13: 7.5, 19: 7.5 };
 
@@ -15,11 +15,15 @@ type NewGameModalProps = {
   onCreated: (game: GameState) => void;
 };
 
+function endpointLabel(endpoint: ApiEndpoint): string {
+  return endpoint.name || endpoint.provider || `接口 #${endpoint.id}`;
+}
+
 export default function NewGameModal({ open, onClose, onCreated }: NewGameModalProps) {
-  const [models, setModels] = useState<ModelConfig[]>([]);
-  const [modelId, setModelId] = useState<number | "">("");
+  const [endpoints, setEndpoints] = useState<ApiEndpoint[]>([]);
+  const [blackChoice, setBlackChoice] = useState<string>("human");
+  const [whiteChoice, setWhiteChoice] = useState<string>("human");
   const [boardSize, setBoardSize] = useState<BoardSize>(19);
-  const [humanColor, setHumanColor] = useState<StoneColor>("B");
   const [komi, setKomi] = useState(String(DEFAULT_KOMI[19]));
   const [promptMode, setPromptMode] = useState<PromptMode>("ascii_and_history");
   const [loading, setLoading] = useState(false);
@@ -31,15 +35,14 @@ export default function NewGameModal({ open, onClose, onCreated }: NewGameModalP
     let cancelled = false;
     setLoading(true);
     setError(null);
-    void api.models
+    void api.endpoints
       .list()
       .then((list) => {
         if (cancelled) return;
-        setModels(list);
-        setModelId((current) => {
-          if (current !== "" && list.some((model) => model.id === current)) return current;
-          return list[0]?.id ?? "";
-        });
+        setEndpoints(list);
+        const firstModel = list.flatMap((endpoint) => endpoint.models)[0];
+        setBlackChoice("human");
+        setWhiteChoice(firstModel ? String(firstModel.id) : "human");
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "加载模型失败");
@@ -54,30 +57,42 @@ export default function NewGameModal({ open, onClose, onCreated }: NewGameModalP
 
   if (!open) return null;
 
+  const modelOptions = endpoints.flatMap((endpoint) =>
+    endpoint.models.map((model) => ({
+      id: model.id,
+      label: `${endpointLabel(endpoint)} · ${model.name}`,
+    })),
+  );
+
+  const sidePayload = (choice: string) =>
+    choice === "human"
+      ? { kind: "human" as const }
+      : { kind: "model" as const, model_config_id: Number(choice) };
+
   const changeSize = (size: BoardSize) => {
     setBoardSize(size);
     setKomi(String(DEFAULT_KOMI[size]));
   };
 
   const submit = async () => {
-    if (modelId === "") {
-      setError("请先选择模型");
-      return;
-    }
     const komiValue = Number(komi);
     if (!Number.isFinite(komiValue)) {
       setError("贴目须为数字");
+      return;
+    }
+    if ((blackChoice !== "human" && !blackChoice) || (whiteChoice !== "human" && !whiteChoice)) {
+      setError("请选择黑白双方");
       return;
     }
     setBusy(true);
     setError(null);
     try {
       const game = await api.games.create({
-        model_config_id: modelId,
         board_size: boardSize,
         komi: komiValue,
-        human_color: humanColor,
         prompt_mode: promptMode,
+        black: sidePayload(blackChoice),
+        white: sidePayload(whiteChoice),
       });
       onCreated(game);
     } catch (err) {
@@ -89,14 +104,14 @@ export default function NewGameModal({ open, onClose, onCreated }: NewGameModalP
 
   return (
     <div
-      className="fixed inset-0 z-20 flex items-center justify-center bg-black/40 p-4"
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/50 p-4"
       onClick={onClose}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="new-game-title"
-        className="w-full max-w-md rounded-xl border border-[var(--border)] bg-[var(--bg)] p-5 text-left shadow-[var(--shadow)]"
+        className="w-full max-w-lg rounded-xl border border-[var(--border)] bg-[var(--bg)] p-5 text-left shadow-[var(--shadow)]"
         onClick={(event) => event.stopPropagation()}
       >
         <h2 id="new-game-title" className="!mb-4 text-lg">
@@ -108,16 +123,16 @@ export default function NewGameModal({ open, onClose, onCreated }: NewGameModalP
           </p>
         ) : null}
         {loading ? <p className="mb-3 text-sm opacity-70">加载模型…</p> : null}
-        {!loading && models.length === 0 ? (
+        {!loading && endpoints.length === 0 ? (
           <p className="mb-3 text-sm">
-            还没有模型。请先前往
+            还没有接口。请先前往
             <Link to="/models" className="mx-1 text-[var(--text-h)] underline" onClick={onClose}>
               模型配置
             </Link>
             添加。
           </p>
         ) : null}
-        <div className="grid gap-3">
+        <div className="grid grid-cols-2 gap-3">
           <label className="flex flex-col gap-1 text-sm">
             <span className="text-[var(--text-h)]">路数</span>
             <select
@@ -131,21 +146,10 @@ export default function NewGameModal({ open, onClose, onCreated }: NewGameModalP
             </select>
           </label>
           <label className="flex flex-col gap-1 text-sm">
-            <span className="text-[var(--text-h)]">执色</span>
-            <select
-              className={inputClass}
-              value={humanColor}
-              onChange={(event) => setHumanColor(event.target.value as StoneColor)}
-            >
-              <option value="B">执黑</option>
-              <option value="W">执白</option>
-            </select>
-          </label>
-          <label className="flex flex-col gap-1 text-sm">
             <span className="text-[var(--text-h)]">贴目</span>
             <input className={inputClass} inputMode="decimal" value={komi} onChange={(event) => setKomi(event.target.value)} />
           </label>
-          <label className="flex flex-col gap-1 text-sm">
+          <label className="col-span-2 flex flex-col gap-1 text-sm">
             <span className="text-[var(--text-h)]">提示模式</span>
             <select
               className={inputClass}
@@ -156,20 +160,28 @@ export default function NewGameModal({ open, onClose, onCreated }: NewGameModalP
               <option value="history_only">仅历史</option>
             </select>
           </label>
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="text-[var(--text-h)]">模型</span>
-            <select
-              className={inputClass}
-              value={modelId}
-              onChange={(event) => setModelId(event.target.value === "" ? "" : Number(event.target.value))}
-            >
-              {models.length === 0 ? <option value="">无可用模型</option> : null}
-              {models.map((model) => (
-                <option key={model.id} value={model.id}>
-                  {model.name}（{model.model_id}）
+          <label className="col-span-2 flex flex-col gap-1 text-sm">
+            <span className="text-[var(--text-h)]">黑方</span>
+            <select className={inputClass} value={blackChoice} onChange={(event) => setBlackChoice(event.target.value)}>
+              <option value="human">人类</option>
+              {modelOptions.map((model) => (
+                <option key={`b-${model.id}`} value={model.id}>
+                  {model.label}
                 </option>
               ))}
             </select>
+          </label>
+          <label className="col-span-2 flex flex-col gap-1 text-sm">
+            <span className="text-[var(--text-h)]">白方</span>
+            <select className={inputClass} value={whiteChoice} onChange={(event) => setWhiteChoice(event.target.value)}>
+              <option value="human">人类</option>
+              {modelOptions.map((model) => (
+                <option key={`w-${model.id}`} value={model.id}>
+                  {model.label}
+                </option>
+              ))}
+            </select>
+            <span className="text-xs opacity-75">双方都可以是人类或模型。开局后本局锁定所选模型。</span>
           </label>
         </div>
         <div className="mt-5 flex justify-end gap-2">
@@ -182,7 +194,7 @@ export default function NewGameModal({ open, onClose, onCreated }: NewGameModalP
           </button>
           <button
             type="button"
-            disabled={busy || modelId === ""}
+            disabled={busy}
             onClick={() => void submit()}
             className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent)] px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
           >

@@ -3,21 +3,21 @@
 @tailwind utilities;
 
 :root {
-  --text: #6b6375;
-  --text-h: #08060d;
-  --bg: #fff;
-  --border: #e5e4e7;
-  --code-bg: #f4f3ec;
-  --accent: #aa3bff;
-  --accent-bg: rgba(170, 59, 255, 0.1);
-  --accent-border: rgba(170, 59, 255, 0.5);
-  --social-bg: rgba(244, 243, 236, 0.5);
-  --shadow:
-    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+  --text: #5c4e42;
+  --text-h: #24180f;
+  --bg: #f3eadc;
+  --panel: rgba(255, 250, 242, 0.86);
+  --border: #d8c7ae;
+  --code-bg: #efe4d2;
+  --accent: #9c3b2e;
+  --accent-bg: rgba(156, 59, 46, 0.1);
+  --accent-border: rgba(156, 59, 46, 0.45);
+  --social-bg: rgba(255, 248, 238, 0.7);
+  --shadow: 0 18px 40px -28px rgba(62, 38, 18, 0.55);
 
-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --mono: ui-monospace, Consolas, monospace;
+  --sans: "Noto Sans SC", "Source Han Sans SC", sans-serif;
+  --heading: "Noto Serif SC", "Songti SC", serif;
+  --mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
 
   font: 18px/145% var(--sans);
   letter-spacing: 0.18px;
@@ -36,17 +36,17 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --text: #9ca3af;
-    --text-h: #f3f4f6;
-    --bg: #16171d;
-    --border: #2e303a;
-    --code-bg: #1f2028;
-    --accent: #c084fc;
-    --accent-bg: rgba(192, 132, 252, 0.15);
-    --accent-border: rgba(192, 132, 252, 0.5);
-    --social-bg: rgba(47, 48, 58, 0.5);
-    --shadow:
-      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+    --text: #cbbba8;
+    --text-h: #f6efe4;
+    --bg: #1a1511;
+    --panel: rgba(38, 31, 25, 0.88);
+    --border: #4a3b2e;
+    --code-bg: #2a221b;
+    --accent: #e07a5f;
+    --accent-bg: rgba(224, 122, 95, 0.16);
+    --accent-border: rgba(224, 122, 95, 0.5);
+    --social-bg: rgba(48, 38, 30, 0.7);
+    --shadow: 0 18px 40px -24px rgba(0, 0, 0, 0.7);
   }
 
   #social .button-icon {
@@ -55,11 +55,10 @@
 }
 
 #root {
-  width: 1126px;
-  max-width: 100%;
-  margin: 0 auto;
-  text-align: center;
-  border-inline: 1px solid var(--border);
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  text-align: left;
   min-height: 100svh;
   display: flex;
   flex-direction: column;
@@ -68,6 +67,77 @@
 
 body {
   margin: 0;
+  background:
+    radial-gradient(circle at 12% -10%, rgba(156, 59, 46, 0.14), transparent 32%),
+    radial-gradient(circle at 100% 0%, rgba(196, 149, 78, 0.18), transparent 28%),
+    var(--bg);
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  backdrop-filter: blur(14px);
+}
+
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  color: var(--text-h);
+  text-decoration: none;
+}
+
+.brand strong {
+  font-family: var(--heading);
+  font-size: 22px;
+  letter-spacing: 0.08em;
+}
+
+.brand span {
+  font-size: 12px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--text);
+}
+
+.nav-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nav-links a,
+.back-link {
+  border-radius: 999px;
+  padding: 6px 12px;
+  color: var(--text-h);
+  text-decoration: none;
+  font-size: 14px;
+}
+
+.nav-links a[aria-current="page"] {
+  background: var(--accent);
+  color: #fffaf4;
+}
+
+.back-link {
+  margin-left: auto;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.page-card,
+main section,
+aside {
+  background: var(--panel);
 }
 
 h1,
@@ -78,9 +148,9 @@ h2 {
 }
 
 h1 {
-  font-size: 56px;
-  letter-spacing: -1.68px;
-  margin: 32px 0;
+  font-size: 40px;
+  letter-spacing: -0.04em;
+  margin: 0 0 12px;
   @media (max-width: 1024px) {
     font-size: 36px;
     margin: 20px 0;

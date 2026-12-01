@@ -6,6 +6,8 @@ import GoBoard, { type TerritoryKind } from "../components/GoBoard";
 import MoveLog, { RULE_ERROR_LABELS, RULE_ERROR_ORDER } from "../components/MoveLog";
 import NewGameModal from "../components/NewGameModal";
 import { groupCoords } from "../lib/boardGeometry";
+import { matchup } from "../lib/matchup";
+import { leadText, marginText, resultText } from "../lib/result";
 import type {
   AttemptFailedData,
   AttemptStartData,
@@ -14,10 +16,144 @@ import type {
   GameMove,
   GameState,
   ScorePreview,
+  Situation,
 } from "../types";
 
 const btn =
   "inline-flex items-center justify-center rounded-lg border px-3 py-2 text-sm font-medium disabled:opacity-50";
+
+function earliestTime(first?: string | null, second?: string | null): string | null {
+  const picks = [first, second].filter((value): value is string => Boolean(value));
+  let best: string | null = null;
+  let bestMs = Number.POSITIVE_INFINITY;
+  for (const value of picks) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed < bestMs) {
+      best = value;
+      bestMs = parsed;
+    }
+  }
+  return best;
+}
+
+function sideText(player: GameState["black_player"], fallback: string): string {
+  if (!player) return fallback;
+  return player.kind === "human" ? "人类" : player.name || "模型";
+}
+
+function switchStatus(game: GameState): string {
+  if (game.status === "scoring") return "点目中";
+  if (game.status === "finished") return "已结束";
+  if (game.thinking_since) return "思考中";
+  if (game.to_move === "human") return "轮到你";
+  return "轮到模型";
+}
+
+function GameSwitcher({ currentId }: { currentId: number }) {
+  const navigate = useNavigate();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<GameState[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [panel, setPanel] = useState<{ top: number; left: number; width: number } | null>(null);
+
+  const placePanel = () => {
+    const button = buttonRef.current;
+    if (!button) return;
+    const rect = button.getBoundingClientRect();
+    const width = Math.min(288, window.innerWidth - 16);
+    const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
+    setPanel({ top: rect.bottom + 8, left, width });
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    placePanel();
+    let cancelled = false;
+    setLoading(true);
+    void api.games
+      .list({ include_undo: true, limit: 20, offset: 0 })
+      .then((result) => {
+        if (cancelled) return;
+        const ranked = result.items
+          .filter((game) => game.status !== "finished")
+          .sort((a, b) => b.id - a.id);
+        setItems(ranked);
+      })
+      .catch(() => {
+        if (!cancelled) setItems([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    const onPointer = (event: MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onLayout = () => placePanel();
+    document.addEventListener("mousedown", onPointer);
+    window.addEventListener("resize", onLayout);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("mousedown", onPointer);
+      window.removeEventListener("resize", onLayout);
+    };
+  }, [open]);
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        ref={buttonRef}
+        type="button"
+        className={`${btn} border-[var(--border)]`}
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        切换对局
+      </button>
+      {open && panel ? (
+        <div
+          className="fixed z-30 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg)] shadow-[var(--shadow)]"
+          style={{ top: panel.top, left: panel.left, width: panel.width }}
+        >
+          {loading ? <p className="px-3 py-3 text-sm opacity-70">加载对局…</p> : null}
+          {!loading && items.length === 0 ? <p className="px-3 py-3 text-sm opacity-70">没有进行中的对局</p> : null}
+          <ul className="max-h-72 overflow-y-auto">
+            {items.map((item) => {
+              const current = item.id === currentId;
+              return (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    disabled={current}
+                    onClick={() => {
+                      setOpen(false);
+                      navigate(`/play/${item.id}`);
+                    }}
+                    className={`flex w-full items-start justify-between gap-3 px-3 py-2 text-left text-sm disabled:cursor-default ${
+                      current ? "bg-[var(--accent-bg)]" : "hover:bg-[var(--accent-bg)]"
+                    }`}
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate font-medium text-[var(--text-h)]">
+                        第 {item.id} 局 · {matchup(item)}
+                      </span>
+                      <span className="block truncate text-xs opacity-70">
+                        {item.board_size} 路 · {item.moves.length} 手
+                        {current ? " · 当前" : ""}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-xs text-[var(--text-h)]">{switchStatus(item)}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 const TERRITORY_KINDS = new Set<TerritoryKind>([
   "territory_b",
@@ -37,14 +173,52 @@ function boardSizeOf(size: number): BoardSize {
   return 19;
 }
 
-function shouldAutoFirstMove(game: GameState): boolean {
+const MODEL_BUSY = "模型正在思考这一手";
+
+async function watchModelTurn(
+  gameId: number,
+  current: () => boolean,
+  applyState: (game: GameState) => void,
+  reportError: (message: string | null) => void,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const deadline = Date.now() + 240_000;
+  while (current() && !signal?.aborted && Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
+    if (!current() || signal?.aborted) return true;
+    try {
+      const fresh = await api.games.get(gameId);
+      if (!current()) return true;
+      const pendingApi = [...fresh.pending_attempts].reverse().find((attempt) => attempt.error_type === "api_error");
+      if (pendingApi) {
+        reportError(pendingApi.error_detail || "模型请求失败");
+        return true;
+      }
+      if (fresh.to_move !== "llm" || fresh.status !== "playing") {
+        applyState(fresh);
+        reportError(null);
+        return true;
+      }
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) return true;
+    }
+  }
+  return false;
+}
+
+function shouldAutoModelMove(game: GameState): boolean {
   return (
-    game.human_color === "W" &&
-    game.moves.length === 0 &&
     game.status === "playing" &&
     game.to_move === "llm" &&
     !game.pending_attempts.some((attempt) => attempt.error_type === "api_error")
   );
+}
+
+function formatElapsed(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  if (minutes <= 0) return `${rest} 秒`;
+  return `${minutes} 分 ${rest.toString().padStart(2, "0")} 秒`;
 }
 
 function formatRate(rate: number | null): string {
@@ -59,22 +233,70 @@ function sideLabel(side: "B" | "W" | "draw" | null | undefined): string {
   return "未分胜负";
 }
 
-function resultText(game: GameState): string {
-  const reason =
-    game.termination === "score"
-      ? "点目"
-      : game.termination === "resign_human"
-        ? "人类认输"
-        : game.termination === "resign_llm"
-          ? "模型认输"
-          : game.termination === "forfeit_illegal"
-            ? "模型违规判负"
-            : "";
+function finalText(game: GameState): string {
   const scores =
     game.black_score != null && game.white_score != null
-      ? `（黑 ${game.black_score} / 白 ${game.white_score}）`
+      ? `黑 ${game.black_score} / 白 ${game.white_score}（含贴目）`
       : "";
-  return [sideLabel(game.winner), reason, scores].filter(Boolean).join(" · ");
+  return [resultText(game), scores].filter(Boolean).join(" · ");
+}
+
+const OWNED = 0.35;
+const LOST = -0.6;
+
+function situationMarks(view: Situation | null, stones: GameState["stones"]) {
+  const territory: Record<string, TerritoryKind> = {};
+  const dead: string[] = [];
+  if (!view?.ownership) return { territory, dead };
+  const colors = new Map(stones.map((stone) => [stone.coord.toUpperCase(), stone.color]));
+  for (const [coord, black] of Object.entries(view.ownership)) {
+    const stone = colors.get(coord.toUpperCase());
+    if (stone === "B" && black < LOST) dead.push(coord);
+    else if (stone === "W" && -black < LOST) dead.push(coord);
+    else if (!stone && black > OWNED) territory[coord] = "territory_b";
+    else if (!stone && black < -OWNED) territory[coord] = "territory_w";
+  }
+  return { territory, dead };
+}
+
+function SituationPanel({
+  view,
+  loading,
+  error,
+}: {
+  view: Situation | null;
+  loading: boolean;
+  error: string | null;
+}) {
+  return (
+    <section className="flex shrink-0 flex-col gap-1 rounded-lg border border-sky-400/50 bg-sky-500/10 px-3 py-2 text-sm">
+      <h2 className="!mb-0 text-base">
+        当前局势
+        {view ? (
+          <span className="ml-2 text-xs font-normal opacity-70">
+            第 {view.move_number} 手后 · 轮到{view.to_play === "B" ? "黑" : "白"}方{loading ? " · 更新中…" : ""}
+          </span>
+        ) : null}
+      </h2>
+      {error ? <p className="text-red-700 dark:text-red-300">局势分析失败：{error}</p> : null}
+      {!error && !view ? <p className="opacity-80">正在分析当前局势…</p> : null}
+      {view ? (
+        <>
+          <p className="font-medium text-[var(--text-h)]">{leadText(view.black_lead)}</p>
+          {view.black_win_rate != null ? (
+            <p>
+              黑胜率 <span className="font-medium text-[var(--text-h)]">{formatRate(view.black_win_rate)}</span>
+            </p>
+          ) : null}
+          <p className="text-xs opacity-80">
+            {view.source === "katago"
+              ? `KataGo 直接估计（未搜索），圆点为预计归属，红叉为可能被吃的棋子。现有数子：黑 ${view.black_area} / 白 ${view.white_area}（含贴目）`
+              : `${view.note ?? "只按当前盘面数子"}：黑 ${view.black_area} / 白 ${view.white_area}（含贴目）`}
+          </p>
+        </>
+      ) : null}
+    </section>
+  );
 }
 
 function captureCounts(moves: GameMove[]): { black: number; white: number } {
@@ -145,12 +367,18 @@ export default function ArenaPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
   const [thinking, setThinking] = useState<AttemptStartData | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [liveFailures, setLiveFailures] = useState<AttemptFailedData[]>([]);
   const [dead, setDead] = useState<string[]>([]);
   const [territory, setTerritory] = useState<Record<string, TerritoryKind>>({});
   const [preview, setPreview] = useState<ScorePreview | null>(null);
   const [showNumbers, setShowNumbers] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const situationSeq = useRef(0);
+  const [situationOpen, setSituationOpen] = useState(false);
+  const [situation, setSituation] = useState<Situation | null>(null);
+  const [situationLoading, setSituationLoading] = useState(false);
+  const [situationError, setSituationError] = useState<string | null>(null);
 
   const loadPreview = useCallback(async (gameId: number, deadList: string[]) => {
     const seq = ++previewSeq.current;
@@ -167,13 +395,23 @@ export default function ArenaPage() {
   }, []);
 
   const runAi = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, allowFollow = true) => {
       const token = epoch.current;
       const current = () => token === epoch.current && !signal?.aborted;
       if (!current()) return;
       setBusy(true);
       setApiError(null);
       setThinking(null);
+      let followed = false;
+      const applyState = (fresh: GameState) => {
+        setGame(fresh);
+        if (fresh.status === "scoring") {
+          setDead([]);
+          setTerritory({});
+          void loadPreview(fresh.id, fresh.dead_stones ?? []);
+        }
+      };
+      let nextModelTurn = false;
       try {
         await api.games.aiMove(
           numericId,
@@ -193,31 +431,53 @@ export default function ArenaPage() {
             },
             move_committed: (data) => {
               if (!current()) return;
-              setGame(data.game_state);
+              applyState({ ...data.game_state, thinking_since: null });
+              setThinking(null);
               setLiveFailures([]);
-              if (data.game_state.status === "scoring") {
-                setDead([]);
-                setTerritory({});
-                void loadPreview(data.game_state.id, []);
-              }
+              nextModelTurn = data.game_state.status === "playing" && data.game_state.to_move === "llm";
             },
             game_over: (data) => {
               if (!current()) return;
               setGame(data.game_state);
               setLiveFailures([]);
               setThinking(null);
+              nextModelTurn = false;
             },
             api_error: (data) => {
               if (!current()) return;
+              if (data.message === MODEL_BUSY && allowFollow) {
+                followed = true;
+                setApiError(null);
+                return;
+              }
               setApiError(data.message || "模型请求失败");
               setThinking(null);
+              nextModelTurn = false;
             },
           },
           signal,
         );
+        if (followed && allowFollow && current()) {
+          const settled = await watchModelTurn(numericId, current, applyState, setApiError, signal);
+          if (!settled && current()) {
+            await runAi(signal, false);
+            return;
+          }
+        }
+        if (nextModelTurn && current()) {
+          await runAi(signal, allowFollow);
+        }
       } catch (err) {
         if (!current() || isAbortError(err)) return;
         const message = err instanceof Error ? err.message : "模型请求失败";
+        if (message === MODEL_BUSY && allowFollow && current()) {
+          const settled = await watchModelTurn(numericId, current, applyState, setApiError, signal);
+          if (!settled && current()) {
+            await runAi(signal, false);
+            return;
+          }
+          return;
+        }
         try {
           const fresh = await api.games.get(numericId);
           if (!current()) return;
@@ -252,6 +512,8 @@ export default function ArenaPage() {
     setPreview(null);
     setDead([]);
     setTerritory({});
+    setSituationOpen(false);
+    setSituation(null);
     setApiError(null);
     setActionError(null);
     setError(null);
@@ -281,7 +543,7 @@ export default function ArenaPage() {
           setDead(loaded.dead_stones ?? []);
         }
         if (cancelled || ac.signal.aborted) return;
-        if (shouldAutoFirstMove(loaded)) await runAi(ac.signal);
+        if (shouldAutoModelMove(loaded)) await runAi(ac.signal);
       } catch (err) {
         if (cancelled || isAbortError(err)) return;
         setError(err instanceof Error ? err.message : "加载对局失败");
@@ -418,7 +680,50 @@ export default function ArenaPage() {
     void loadPreview(game.id, next);
   };
 
+  const modelThinking = Boolean(
+    game &&
+      game.status === "playing" &&
+      game.to_move === "llm" &&
+      !apiError &&
+      (busy || thinking || game.thinking_since),
+  );
   const humanTurn = game?.status === "playing" && game.to_move === "human" && !busy;
+  const thinkingSince = earliestTime(thinking?.started_at, game?.thinking_since);
+
+  useEffect(() => {
+    if (!modelThinking) {
+      setElapsedSec(0);
+      return;
+    }
+    const parsed = thinkingSince ? Date.parse(thinkingSince) : Number.NaN;
+    const origin = Number.isFinite(parsed) ? parsed : Date.now();
+    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - origin) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [modelThinking, thinkingSince]);
+  const situationGameId = game?.id;
+  const situationPlies = game?.moves.length ?? 0;
+  const showSituation = situationOpen && game?.status === "playing";
+  useEffect(() => {
+    if (!showSituation || !situationGameId) return;
+    const seq = ++situationSeq.current;
+    setSituationLoading(true);
+    setSituationError(null);
+    api.games
+      .situation(situationGameId)
+      .then((view) => {
+        if (seq === situationSeq.current) setSituation(view);
+      })
+      .catch((err) => {
+        if (seq === situationSeq.current) setSituationError(err instanceof Error ? err.message : "请求失败");
+      })
+      .finally(() => {
+        if (seq === situationSeq.current) setSituationLoading(false);
+      });
+  }, [showSituation, situationGameId, situationPlies]);
+  const marks = situationMarks(showSituation ? situation : null, game?.stones ?? []);
+
   const captures = captureCounts(game?.moves ?? []);
   const pending = mergePending(game?.pending_attempts ?? [], liveFailures);
   const canUndo =
@@ -427,20 +732,21 @@ export default function ArenaPage() {
     ((game.moves.length ?? 0) > 0 || pending.length > 0 || Boolean(apiError));
 
   return (
-    <div className="flex w-full flex-col gap-4 p-4 text-left md:p-6">
-      <header className="flex flex-wrap items-start justify-between gap-3">
+    <div className="flex h-full min-h-0 w-full flex-col gap-3 overflow-hidden p-4 text-left md:p-5">
+      <header className="flex shrink-0 flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="!mb-1 text-xl">对弈</h2>
           {game ? (
             <p className="text-sm">
-              {game.model_name} · {game.board_size} 路 · 贴目 {game.komi} ·{" "}
-              {game.human_color === "B" ? "你执黑" : "你执白"} · {promptLabel(game.prompt_mode)}
+              黑 {sideText(game.black_player, game.human_color === "B" ? "人类" : game.model_name)} · 白{" "}
+              {sideText(game.white_player, game.human_color === "W" ? "人类" : game.model_name)} · {game.board_size} 路 · 贴目 {game.komi} · {promptLabel(game.prompt_mode)}
             </p>
           ) : (
             <p className="text-sm opacity-70">加载对局</p>
           )}
         </div>
         <div className="flex flex-wrap gap-2">
+          {game ? <GameSwitcher currentId={game.id} /> : null}
           <button type="button" className={`${btn} border-[var(--border)]`} onClick={() => setModalOpen(true)}>
             新开局
           </button>
@@ -456,7 +762,7 @@ export default function ArenaPage() {
       {apiError ? (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-300/60 bg-red-500/10 px-3 py-2 text-sm text-red-800 dark:text-red-200"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-red-300/60 bg-red-500/10 px-3 py-2 text-sm text-red-800 dark:text-red-200"
         >
           <p>模型请求失败：{apiError}</p>
           <button
@@ -483,52 +789,69 @@ export default function ArenaPage() {
       {loading && !game ? <p className="text-sm opacity-70">加载对局…</p> : null}
 
       {game ? (
-        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
-          <section className="flex flex-col gap-3">
+        <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_minmax(11rem,34%)] items-stretch gap-4 overflow-hidden lg:grid-cols-[minmax(0,1fr)_22rem] lg:grid-rows-1">
+          <section className="flex min-h-0 flex-col gap-2 overflow-hidden">
+            <div className="flex min-h-0 flex-1 items-center justify-center [container-type:size]">
             <GoBoard
               size={boardSizeOf(game.board_size)}
               stones={game.stones}
               lastMove={lastCoord(game.moves)}
               mode={game.status === "scoring" ? "score" : "play"}
-              deadCoords={dead}
-              territory={territory}
+              deadCoords={showSituation ? marks.dead : dead}
+              territory={showSituation ? marks.territory : territory}
               nextColor={game.moves.length % 2 === 0 ? "B" : "W"}
               showCoords
               moveNumbers={showNumbers ? moveNumberMap(game.moves) : {}}
               onPlace={(coord) => void playCoord(coord)}
               onToggleDead={onToggleDead}
-              className="w-full"
+              fit
+              className="max-h-full max-w-full"
             />
-            <p className="text-sm text-[var(--text-h)]">
-              {game.status === "playing" && game.to_move === "human" ? "轮到你落子" : null}
-              {game.status === "playing" && game.to_move === "llm" && !apiError ? "轮到模型" : null}
-              {game.status === "playing" && game.to_move === "llm" && apiError ? "模型请求未完成" : null}
-              {game.status === "scoring" ? "点目：点击棋子切换整块死活" : null}
-              {game.status === "finished" ? `对局结束 · ${resultText(game)}` : null}
-            </p>
-            {thinking || (busy && game.to_move === "llm") ? (
-              <p className="text-sm">
-                {thinking
-                  ? `模型正在思考第 ${thinking.ply} 手（第 ${thinking.attempt_index + 1} 次尝试）`
-                  : "模型正在思考…"}
-              </p>
-            ) : null}
+            </div>
+            <div className="flex h-11 shrink-0 items-center">
+              {modelThinking ? (
+                <div className="flex h-full min-w-0 flex-1 items-center gap-3 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-bg)] px-3 text-sm text-[var(--text-h)]">
+                  <span className="inline-block size-2 shrink-0 animate-pulse rounded-full bg-[var(--accent)]" />
+                  <span className="truncate">
+                    模型正在思考
+                    {thinking ? `第 ${thinking.ply} 手（第 ${thinking.attempt_index + 1} 次尝试）` : ""}
+                    ，已用 {formatElapsed(elapsedSec)}
+                  </span>
+                </div>
+              ) : (
+                <p className="truncate text-sm text-[var(--text-h)]">
+                  {game.status === "playing" && game.to_move === "human"
+                    ? `轮到${game.moves.length % 2 === 0 ? "黑" : "白"}方`
+                    : null}
+                  {game.status === "playing" && game.to_move === "llm" && apiError ? "模型请求未完成" : null}
+                  {game.status === "scoring" ? "点目：点击棋子切换整块死活" : null}
+                  {game.status === "finished" ? `对局结束 · ${finalText(game)}` : null}
+                </p>
+              )}
+            </div>
             {game.status === "scoring" && preview ? (
-              <div className="flex flex-col gap-1 rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-sm">
+              <div className="flex shrink-0 flex-col gap-1 rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-sm">
                 <p className="font-medium text-[var(--text-h)]">
                   中国规则算目预览：黑 {preview.black} 目 · 白 {preview.white} 目（含贴目 {game.komi}） ·{" "}
                   {preview.winner === "draw"
                     ? "和棋"
-                    : `${sideLabel(preview.winner)}（差 ${Math.abs(preview.black - preview.white)} 目）`}
+                    : `${sideLabel(preview.winner)} ${marginText(preview.black, preview.white)}`}
                 </p>
                 <p className="text-xs opacity-80">
                   点击棋盘上的棋子可标记或取消整块死子（当前已标死子 {dead.length} 颗），确认无误后点击「确认结算」结束对局。
                 </p>
               </div>
             ) : null}
-            <div className="flex flex-wrap gap-2">
+            <div className="flex shrink-0 flex-wrap gap-2">
               {game.status === "playing" ? (
                 <>
+                  <button
+                    type="button"
+                    className={`${btn} ${situationOpen ? "border-sky-400/70 bg-sky-500/10" : "border-[var(--border)]"}`}
+                    onClick={() => setSituationOpen((open) => !open)}
+                  >
+                    {situationOpen ? "隐藏局势" : "查看局势"}
+                  </button>
                   <button type="button" className={`${btn} border-[var(--border)]`} disabled={!humanTurn} onClick={() => void playCoord("PASS")}>
                     停一手
                   </button>
@@ -589,8 +912,8 @@ export default function ArenaPage() {
             </div>
           </section>
 
-          <aside className="flex flex-col gap-4 rounded-xl border border-[var(--border)] p-4">
-            <section className="flex flex-col gap-3">
+          <aside className="flex h-full min-h-0 flex-col gap-4 overflow-hidden rounded-xl border border-[var(--border)] p-4">
+            <section className="flex shrink-0 flex-col gap-3">
               <h2 className="!mb-0 text-base">本局统计</h2>
               <p className="text-sm">
                 首次合法率 <span className="font-medium text-[var(--text-h)]">{formatRate(game.stats.first_legal_rate)}</span>
@@ -617,6 +940,9 @@ export default function ArenaPage() {
                 显示手数
               </label>
             </section>
+            {showSituation ? (
+              <SituationPanel view={situation} loading={situationLoading} error={situationError} />
+            ) : null}
             <MoveLog moves={game.moves} pendingAttempts={pending} />
           </aside>
         </div>

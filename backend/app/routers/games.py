@@ -8,10 +8,9 @@ import anyio
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response, StreamingResponse
 
-from app.llm_client import LLMError
-
 from app.game_service import (
     create_game,
+    delete_game,
     enter_scoring,
     export_jsonl,
     export_sgf,
@@ -20,9 +19,10 @@ from app.game_service import (
     list_games,
     resign,
     resume,
-    run_ai_move,
     score_confirm,
     score_preview,
+    situation,
+    subscribe_ai_move,
     undo,
 )
 from app.main import get_db, get_llm, raise_mapped
@@ -39,35 +39,6 @@ def _sse(event: dict) -> str:
 async def _empty() -> AsyncIterator[str]:
     if False:
         yield ""
-
-
-class _RacingLLM:
-    """Cancel an in-flight model call when the SSE client disconnects first."""
-
-    def __init__(self, inner, disconnected: asyncio.Event) -> None:
-        self.inner = inner
-        self.disconnected = disconnected
-
-    async def chat(self, **kwargs):
-        if self.disconnected.is_set():
-            raise LLMError("client disconnected")
-        call = asyncio.create_task(self.inner.chat(**kwargs))
-        stopped = asyncio.create_task(self.disconnected.wait())
-        try:
-            await asyncio.wait({call, stopped}, return_when=asyncio.FIRST_COMPLETED)
-            if call.done() and not call.cancelled():
-                return call.result()
-            call.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.shield(call)
-            raise LLMError("client disconnected")
-        finally:
-            if not stopped.done():
-                stopped.cancel()
-            if not call.done():
-                call.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(call)
 
 
 class _DisconnectStream(StreamingResponse):
@@ -139,6 +110,15 @@ async def get_one(game_id: int, db: str = Depends(get_db)) -> dict:
         raise_mapped(exc)
 
 
+@router.delete("/{game_id}", status_code=204)
+async def delete_one(game_id: int, db: str = Depends(get_db)) -> Response:
+    try:
+        await delete_game(db, game_id)
+    except Exception as exc:
+        raise_mapped(exc)
+    return Response(status_code=204)
+
+
 @router.post("/{game_id}/human-move")
 async def post_human_move(game_id: int, body: HumanMove, db: str = Depends(get_db)) -> dict:
     try:
@@ -154,7 +134,7 @@ async def post_ai_move(
     llm=Depends(get_llm),
 ):
     disconnected = asyncio.Event()
-    agen = run_ai_move(db, game_id, _RacingLLM(llm, disconnected), lambda: disconnected.is_set())
+    agen = subscribe_ai_move(db, game_id, llm, lambda: disconnected.is_set())
     try:
         first = await anext(agen)
     except StopAsyncIteration:
@@ -231,6 +211,14 @@ async def post_resign(game_id: int, db: str = Depends(get_db)) -> dict:
 async def post_score_preview(game_id: int, body: DeadStones, db: str = Depends(get_db)) -> dict:
     try:
         return await score_preview(db, game_id, body.dead)
+    except Exception as exc:
+        raise_mapped(exc)
+
+
+@router.get("/{game_id}/situation")
+async def get_situation(game_id: int, db: str = Depends(get_db)) -> dict:
+    try:
+        return await situation(db, game_id)
     except Exception as exc:
         raise_mapped(exc)
 
