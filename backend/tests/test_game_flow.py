@@ -9,6 +9,7 @@ from app.game_service import (
     GameNotFound,
     commit_move,
     create_game,
+    delete_game,
     get_game,
     human_move,
     list_games,
@@ -358,6 +359,34 @@ async def test_list_games_filters_undo_size_prompt_and_termination(tmp_path):
     assert by_model["total"] == 2
 
 
+async def test_list_games_records_both_sides_and_filters_either_model(tmp_path):
+    db, first = await start_game(tmp_path)
+    other = await create_model(
+        db,
+        name="KataGo",
+        provider="katago",
+        base_url="http://127.0.0.1:9",
+        api_key="local",
+        model_id="kata1",
+    )
+    game = await create_game(
+        db,
+        model_config_id=None,
+        board_size=19,
+        komi=7.5,
+        human_color=None,
+        prompt_mode="ascii_and_history",
+        black={"kind": "model", "model_config_id": first["model_config_id"]},
+        white={"kind": "model", "model_config_id": other["id"]},
+    )
+    listed = await list_games(db, **_list_kwargs())
+    row = next(item for item in listed["items"] if item["id"] == game["id"])
+    assert row["black_player"]["name"] == "DeepSeek"
+    assert row["white_player"]["name"] == "KataGo"
+    by_white = await list_games(db, **_list_kwargs(model_config_id=other["id"]))
+    assert [item["id"] for item in by_white["items"]] == [game["id"]]
+
+
 async def test_create_game_snapshots_raw_api_key_and_defaults_komi(tmp_path):
     db, game = await start_game(tmp_path, human_color="B", board_size=9, komi=None)
     assert game["status"] == "playing"
@@ -660,3 +689,29 @@ def test_forfeit_and_settled_attempts_use_micro_rules():
     assert settled["first_legal_rate"] == 0
     assert settled["avg_retries"] == 1
     assert settled["avg_latency_ms"] == 70
+
+
+@pytest.mark.asyncio
+async def test_delete_game_removes_moves_and_attempts(tmp_path):
+    db, game = await start_game(tmp_path)
+    await human_move(db, game["id"], "Q16")
+    await delete_game(db, game["id"])
+    with pytest.raises(GameNotFound):
+        await get_game(db, game["id"])
+    listed = await list_games(db, **_list_kwargs())
+    assert listed["total"] == 0
+    conn = await connect(db)
+    try:
+        moves = await (await conn.execute("SELECT COUNT(*) AS n FROM moves")).fetchone()
+        attempts = await (await conn.execute("SELECT COUNT(*) AS n FROM llm_attempts")).fetchone()
+    finally:
+        await conn.close()
+    assert moves["n"] == 0
+    assert attempts["n"] == 0
+
+
+@pytest.mark.asyncio
+async def test_delete_missing_game(tmp_path):
+    db, _game = await start_game(tmp_path)
+    with pytest.raises(GameNotFound):
+        await delete_game(db, 999)

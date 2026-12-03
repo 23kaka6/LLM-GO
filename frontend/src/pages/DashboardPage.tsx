@@ -129,20 +129,19 @@ export default function DashboardPage() {
   const hasGames = rows.length > 0;
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-6xl flex-col gap-6 p-6">
-      <header className="flex flex-wrap items-center justify-between gap-3">
+    <main className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 p-5 sm:p-8">
+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--border)] pb-6">
         <div>
-          <h1 className="text-2xl font-semibold text-[var(--text-h)]">多模型看板</h1>
-          <p className="text-sm opacity-75">
-            按模型汇总胜率、首次合法率、犯错分布与耗时
-          </p>
+          <p className="eyebrow">Model Performance</p>
+          <h1 className="mt-2 text-3xl font-semibold text-[var(--text-h)]">多模型看板</h1>
+          <p className="mt-1 text-sm opacity-75">按模型汇总胜率、首次合法率、犯错分布与耗时</p>
         </div>
-        <Link to="/" className={`${btn} border-[var(--border)] text-[var(--text-h)]`}>
+        <Link to="/" className={`${btn} border-[var(--border)] bg-[var(--panel)] text-[var(--text-h)] hover:border-[var(--accent-border)]`}>
           返回首页
         </Link>
       </header>
 
-      <section className="grid gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4 sm:grid-cols-2 lg:grid-cols-4">
+      <section className="grid gap-4 rounded-xl border border-[var(--border)] bg-[var(--panel)] p-5 sm:grid-cols-2 lg:grid-cols-4">
         <label className="flex flex-col gap-1 text-sm">
           <span>路数</span>
           <select
@@ -187,27 +186,27 @@ export default function DashboardPage() {
       </section>
 
       {error ? (
-        <p className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
+        <p role="alert" className="rounded-lg border border-red-300/60 bg-red-500/10 px-4 py-3 text-sm text-red-800">
           {error}
         </p>
       ) : null}
 
       {loading ? (
-        <p className="text-sm text-gray-600 dark:text-gray-400">加载中…</p>
+        <p className="text-sm text-[var(--text)]">加载中…</p>
       ) : null}
 
       {!loading && !error && !hasGames ? (
-        <p className="rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-6 text-sm text-gray-600 dark:text-gray-400">
+        <div className="empty-state text-sm">
           当前筛选条件下没有对局数据。请调整路数、提示模式，或取消「仅完赛对局」后再查看。
-        </p>
+        </div>
       ) : null}
 
       {!loading && hasGames ? (
         <>
-          <h2 className="text-lg font-medium text-[var(--text-h)]">汇总表</h2>
-          <div className="overflow-x-auto rounded-xl border border-[var(--border)]">
-            <table className="min-w-full text-left text-sm">
-              <thead className="border-b border-[var(--border)] bg-[var(--accent-bg)]/40">
+          <h2 className="section-title">汇总表</h2>
+          <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--panel)]">
+            <table className="data-table min-w-full text-left text-sm">
+              <thead className="border-b border-[var(--border)] bg-[var(--accent-bg)]/60 text-xs uppercase tracking-wider">
                 <tr>
                   <th className="px-3 py-2 font-medium">模型</th>
                   <th className="px-3 py-2 font-medium">对局数</th>
@@ -274,7 +273,7 @@ export default function DashboardPage() {
           </div>
 
           <section className="grid gap-6 lg:grid-cols-1">
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4">
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-5">
               <h2 className="mb-4 text-base font-medium text-[var(--text-h)]">首次合法率</h2>
               <ResponsiveContainer width="100%" height={280}>
                 <BarChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
@@ -287,16 +286,17 @@ export default function DashboardPage() {
                     }
                   />
                   <Bar
+                    isAnimationActive={false}
                     dataKey="firstLegalPct"
                     name="首次合法率"
-                    fill="var(--accent)"
+                    fill="#a44332"
                     radius={[4, 4, 0, 0]}
                   />
                 </BarChart>
               </ResponsiveContainer>
             </div>
 
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4">
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-5">
               <h2 className="mb-4 text-base font-medium text-[var(--text-h)]">五类错误分布</h2>
               <ResponsiveContainer width="100%" height={300}>
                 <BarChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
@@ -308,6 +308,7 @@ export default function DashboardPage() {
                   {RULE_ERROR_ORDER.map((key) => (
                     <Bar
                       key={key}
+                      isAnimationActive={false}
                       dataKey={key}
                       name={RULE_ERROR_LABELS[key]}
                       stackId="violations"
@@ -318,7 +319,7 @@ export default function DashboardPage() {
               </ResponsiveContainer>
             </div>
 
-            <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4">
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-5">
               <h2 className="mb-4 text-base font-medium text-[var(--text-h)]">平均单次尝试耗时</h2>
               <ResponsiveContainer width="100%" height={280}>
                 <BarChart data={chartData} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
@@ -331,9 +332,10 @@ export default function DashboardPage() {
                     }
                   />
                   <Bar
+                    isAnimationActive={false}
                     dataKey="avgLatencyMs"
                     name="平均耗时"
-                    fill="#0ea5e9"
+                    fill="#4f6959"
                     radius={[4, 4, 0, 0]}
                   />
                 </BarChart>

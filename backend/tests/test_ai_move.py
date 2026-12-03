@@ -1,8 +1,9 @@
 import asyncio
+import contextlib
 import json
 
 from app.database import connect, init_db
-from app.game_service import create_game, get_game, human_move, run_ai_move
+from app.game_service import _game_lock, create_game, get_game, human_move, run_ai_move, subscribe_ai_move
 from app.llm_client import LLMError, LLMResult
 from app.model_service import create_model
 from go_engine.board import Board
@@ -113,6 +114,16 @@ def _opening_messages() -> list[dict]:
 
 async def _drain(agen):
     return [event async for event in agen]
+
+
+async def _wait_for_lock_waiter(game_id: int) -> None:
+    lock = _game_lock(game_id)
+    for _ in range(100):
+        waiters = getattr(lock, "_waiters", None)
+        if waiters:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("第二路请求没有停在这一手的锁上")
 
 
 async def test_third_retry_forfeits_and_keeps_earlier_errors(tmp_path):
@@ -254,7 +265,7 @@ async def test_disconnect_before_second_request_keeps_playing(tmp_path):
     assert state["pending_attempts"][0]["attempt_index"] == 0
 
 
-async def test_locked_game_returns_retryable_api_error_without_second_inference(tmp_path):
+async def test_second_request_waits_for_the_inflight_move(tmp_path):
     db, game = await start_game(tmp_path, human_color="W")
 
     class HoldingLLM(ScriptedLLM):
@@ -270,28 +281,126 @@ async def test_locked_game_returns_retryable_api_error_without_second_inference(
 
     holder = HoldingLLM()
     collected = asyncio.create_task(_drain(run_ai_move(db, game["id"], holder, lambda: False)))
-    try:
-        await asyncio.wait_for(holder.started.wait(), timeout=2)
-        second = ScriptedLLM([reply("MOVE: Q16")])
-        events = [event async for event in run_ai_move(db, game["id"], second, lambda: False)]
-        assert len(events) == 1
-        assert events[0]["event"] == "api_error"
-        assert events[0]["data"]["retryable"] is True
-        assert second.calls == []
-        assert len(second.script) == 1
-        mid = await get_game(db, game["id"])
-        assert mid["status"] == "playing"
-        assert mid["moves"] == []
-        assert mid["pending_attempts"] == []
-        assert mid["termination"] is None
-    finally:
-        holder.release.set()
+    await asyncio.wait_for(holder.started.wait(), timeout=2)
+    second = ScriptedLLM([reply("MOVE: Q16")])
+    follow = asyncio.create_task(_drain(run_ai_move(db, game["id"], second, lambda: False)))
+    await _wait_for_lock_waiter(game["id"])
+    assert second.calls == []
+    mid = await get_game(db, game["id"])
+    assert mid["moves"] == []
+    holder.release.set()
     first_events = await asyncio.wait_for(collected, timeout=2)
+    second_events = await asyncio.wait_for(follow, timeout=2)
     assert first_events[-1]["event"] == "move_committed"
-    assert len(holder.calls) == 1
+    assert [event["event"] for event in second_events] == ["attempt_start", "move_committed"]
+    assert second_events[-1]["data"]["move"]["coord"] == "D4"
+    assert second.calls == []
     final = await get_game(db, game["id"])
     assert [move["coord"] for move in final["moves"]] == ["D4"]
     assert final["status"] == "playing"
+
+
+async def test_follower_plays_when_the_holder_is_cancelled(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+
+    class HoldingLLM(ScriptedLLM):
+        def __init__(self):
+            super().__init__([reply("MOVE: D4")])
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def chat(self, **kwargs):
+            self.started.set()
+            await self.release.wait()
+            return await super().chat(**kwargs)
+
+    holder = HoldingLLM()
+    collected = asyncio.create_task(_drain(run_ai_move(db, game["id"], holder, lambda: False)))
+    await asyncio.wait_for(holder.started.wait(), timeout=2)
+    second = ScriptedLLM([reply("MOVE: Q16")])
+    follow = asyncio.create_task(_drain(run_ai_move(db, game["id"], second, lambda: False)))
+    await _wait_for_lock_waiter(game["id"])
+    collected.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await collected
+    events = await asyncio.wait_for(follow, timeout=2)
+    assert events[-1]["event"] == "move_committed"
+    assert events[-1]["data"]["move"]["coord"] == "Q16"
+    assert len(second.calls) == 1
+    final = await get_game(db, game["id"])
+    assert [move["coord"] for move in final["moves"]] == ["Q16"]
+
+
+async def test_leaving_the_page_keeps_the_model_thinking(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+
+    class HoldingLLM(ScriptedLLM):
+        def __init__(self):
+            super().__init__([reply("MOVE: D4")])
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.cancelled = asyncio.Event()
+
+        async def chat(self, **kwargs):
+            self.started.set()
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
+            return await super().chat(**kwargs)
+
+    holder = HoldingLLM()
+    first = subscribe_ai_move(db, game["id"], holder, lambda: False)
+    opened = await anext(first)
+    assert opened["event"] == "attempt_start"
+    started_at = opened["data"]["started_at"]
+    await first.aclose()
+    await asyncio.sleep(0.05)
+    assert not holder.cancelled.is_set()
+    mid = await get_game(db, game["id"])
+    assert mid["thinking_since"] == started_at
+    assert mid["moves"] == []
+
+    second_llm = ScriptedLLM([reply("MOVE: Q16")])
+    follow = subscribe_ai_move(db, game["id"], second_llm, lambda: False)
+    replayed = await anext(follow)
+    assert replayed["event"] == "attempt_start"
+    assert replayed["data"]["started_at"] == started_at
+    assert second_llm.calls == []
+
+    holder.release.set()
+    events = [replayed]
+    async for event in follow:
+        events.append(event)
+    assert events[-1]["event"] == "move_committed"
+    assert events[-1]["data"]["move"]["coord"] == "D4"
+    assert len(holder.calls) == 1
+    assert second_llm.calls == []
+    final = await get_game(db, game["id"])
+    assert final["thinking_since"] is None
+    assert [move["coord"] for move in final["moves"]] == ["D4"]
+
+
+async def test_saved_thinking_clock_is_reused_after_refresh(tmp_path):
+    db, game = await start_game(tmp_path, human_color="W")
+    saved = "2026-11-26T01:02:03+00:00"
+    conn = await connect(db)
+    try:
+        await conn.execute(
+            "UPDATE games SET thinking_started_at = ? WHERE id = ?",
+            (saved, game["id"]),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+    llm = ScriptedLLM([reply("MOVE: D4")])
+    events = [event async for event in subscribe_ai_move(db, game["id"], llm, lambda: False)]
+    starts = [event for event in events if event["event"] == "attempt_start"]
+    assert starts[0]["data"]["started_at"] == saved
+    final = await get_game(db, game["id"])
+    assert final["moves"][0]["coord"] == "D4"
+    assert final["thinking_since"] is None
 
 
 async def test_fourth_attempt_can_still_be_legal(tmp_path):
@@ -371,21 +480,26 @@ async def test_occupied_point_consumes_a_rule_attempt(tmp_path):
     assert "该交叉点已有棋子" in llm.calls[1]["messages"][-1]["content"]
 
 
-async def test_ongoing_game_uses_updated_max_tokens_and_timeout_for_same_model(tmp_path):
+async def test_game_keeps_the_model_selected_at_the_start(tmp_path):
     from app.model_service import update_model
 
     db, game = await start_game(tmp_path, human_color="W")
+    original = game["model_id_snapshot"]
     await update_model(
         db,
         game["model_config_id"],
-        max_tokens=9192,
-        timeout_sec=240,
-        temperature=0.1,
+        name="改后的模型",
+        model_id="qwen3.8-max-0902",
+        base_url="https://example.invalid/v1",
+        api_key="sk-rotated-key-9999",
+        max_tokens=16384,
     )
     llm = ScriptedLLM([reply("MOVE: Q16")])
     events = [event async for event in run_ai_move(db, game["id"], llm, lambda: False)]
     assert events[-1]["event"] == "move_committed"
-    assert llm.calls[0]["max_tokens"] == 9192
-    assert llm.calls[0]["timeout_sec"] == 240
-    assert llm.calls[0]["temperature"] == 0.1
-    assert llm.calls[0]["api_key"] == API_KEY
+    assert llm.calls[0]["model"] == original
+    assert llm.calls[0]["base_url"] == "http://127.0.0.1:8001/v1"
+    assert llm.calls[0]["api_key"] == "sk-rotated-key-9999"
+    state = await get_game(db, game["id"])
+    assert state["model_name"] == "DeepSeek"
+    assert state["model_id_snapshot"] == original

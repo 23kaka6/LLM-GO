@@ -8,6 +8,13 @@ KATAGO_MODEL = KATAGO_DIR / "models" / "kata1-tf3-b11c768-s12382M-d6533M.bin.gz"
 KATAGO_CONFIG = KATAGO_DIR / "default_gtp.cfg"
 KATAGO_MODEL_ID = "kata1-tf3-b11c768-s12382M-d6533M"
 KATAGO_NAME = "KataGo NPU"
+DEFAULT_SETTINGS = {
+    "device": "NPU",
+    "rules": "chinese",
+    "max_visits": 100,
+    "max_time": 15,
+    "num_search_threads": 1,
+}
 
 
 class KataGoError(Exception):
@@ -18,7 +25,39 @@ def katago_available() -> bool:
     return KATAGO_EXE.is_file() and KATAGO_MODEL.is_file() and KATAGO_CONFIG.is_file()
 
 
-def _default_command() -> list[str]:
+def normalize_settings(extra_params: dict | None) -> dict:
+    settings = dict(DEFAULT_SETTINGS)
+    if isinstance(extra_params, dict):
+        settings.update(extra_params)
+    settings["device"] = str(settings["device"]).upper()
+    settings["rules"] = str(settings["rules"]).lower()
+    if settings["device"] not in {"NPU", "GPU", "CPU"}:
+        raise KataGoError("KataGo device 仅支持 NPU、GPU 或 CPU")
+    if settings["rules"] != "chinese":
+        raise KataGoError("KataGo rules 当前仅支持 chinese，与平台结算规则保持一致")
+    for key, minimum, maximum in (
+        ("max_visits", 1, 1_000_000),
+        ("max_time", 1, 3600),
+        ("num_search_threads", 1, 128),
+    ):
+        try:
+            value = int(settings[key])
+        except (TypeError, ValueError) as exc:
+            raise KataGoError(f"KataGo {key} 必须是整数") from exc
+        if not minimum <= value <= maximum:
+            raise KataGoError(f"KataGo {key} 必须在 {minimum} 到 {maximum} 之间")
+        settings[key] = value
+    return settings
+
+
+def _default_command(device: str = "NPU") -> list[str]:
+    provider = "openvino" if device in {"NPU", "GPU"} else "cpu"
+    override = f"onnxProvider={provider},logSearchInfo=false"
+    if device in {"NPU", "GPU"}:
+        override = (
+            f"onnxProvider=openvino,onnxOpenVINODeviceType={device},"
+            "onnxOpenVINOCacheDir=katago_ov_cache,logSearchInfo=false"
+        )
     return [
         str(KATAGO_EXE),
         "gtp",
@@ -27,7 +66,7 @@ def _default_command() -> list[str]:
         "-config",
         str(KATAGO_CONFIG),
         "-override-config",
-        "onnxProvider=openvino,onnxOpenVINODeviceType=NPU,onnxOpenVINOCacheDir=katago_ov_cache,logSearchInfo=false",
+        override,
     ]
 
 
@@ -48,10 +87,16 @@ class KataGoEngine:
         komi: float,
         moves: list[tuple[str, str]],
         to_play: str,
+        settings: dict | None = None,
     ) -> str:
+        config = normalize_settings(settings)
         async with self._lock:
-            await self._load_position(size, komi, moves)
-            for setting in ("maxVisits 100", "maxTime 15"):
+            await self._load_position(size, komi, moves, rules=config["rules"])
+            for setting in (
+                f"maxVisits {config['max_visits']}",
+                f"maxTime {config['max_time']}",
+                f"numSearchThreads {config['num_search_threads']}",
+            ):
                 try:
                     await self._command(f"kata-set-param {setting}")
                 except KataGoError:
@@ -68,20 +113,29 @@ class KataGoEngine:
         size: int,
         komi: float,
         moves: list[tuple[str, str]],
+        settings: dict | None = None,
     ) -> dict:
         """One raw network evaluation of the current position, from Black's side."""
+        config = normalize_settings(settings)
         async with self._lock:
-            await self._load_position(size, komi, moves)
+            await self._load_position(size, komi, moves, rules=config["rules"])
             reply = await self._command("kata-raw-nn 0")
         return parse_raw_nn(reply, size)
 
-    async def _load_position(self, size: int, komi: float, moves: list[tuple[str, str]]) -> None:
+    async def _load_position(
+        self,
+        size: int,
+        komi: float,
+        moves: list[tuple[str, str]],
+        *,
+        rules: str = "chinese",
+    ) -> None:
         await self._ensure()
         await self._command(f"boardsize {size}")
         await self._command("clear_board")
         await self._command(f"komi {komi}")
         try:
-            await self._command("kata-set-rules chinese")
+            await self._command(f"kata-set-rules {rules}")
         except KataGoError:
             pass
         for color, coord in moves:
@@ -196,6 +250,7 @@ def parse_raw_nn(reply: str, size: int) -> dict:
 
 
 _engine: KataGoEngine | None = None
+_engines: dict[str, KataGoEngine] = {}
 
 
 def engine() -> KataGoEngine:
@@ -203,6 +258,15 @@ def engine() -> KataGoEngine:
     if _engine is None:
         _engine = KataGoEngine()
     return _engine
+
+
+def engine_for(settings: dict | None = None) -> KataGoEngine:
+    config = normalize_settings(settings)
+    if config == DEFAULT_SETTINGS:
+        return engine()
+    if config["device"] not in _engines:
+        _engines[config["device"]] = KataGoEngine(_default_command(config["device"]))
+    return _engines[config["device"]]
 
 
 async def ensure_katago_opponent(db: str) -> None:
@@ -236,5 +300,5 @@ async def ensure_katago_opponent(db: str) -> None:
         temperature=0,
         max_tokens=1,
         timeout_sec=120,
-        extra_params={"device": "NPU", "rules": "chinese"},
+        extra_params=dict(DEFAULT_SETTINGS),
     )

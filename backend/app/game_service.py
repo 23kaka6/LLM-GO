@@ -504,8 +504,8 @@ async def list_games(
         clauses.append(
             """(
                 model_config_id = ?
-                OR json_extract(players_json, '$.black.model_config_id') = ?
-                OR json_extract(players_json, '$.white.model_config_id') = ?
+                OR CAST(json_extract(players_json, '$.black.model_config_id') AS CHAR) = ?
+                OR CAST(json_extract(players_json, '$.white.model_config_id') AS CHAR) = ?
             )"""
         )
         args.extend([model_config_id, model_config_id, model_config_id])
@@ -839,7 +839,7 @@ async def score_confirm(db: str, game_id: int, dead: list[str]) -> dict:
 
 async def situation(db: str, game_id: int) -> dict:
     """KataGo's estimate of the current position, plus a plain area count."""
-    from app.katago_gtp import KataGoError, engine, katago_available
+    from app.katago_gtp import KataGoError, engine_for, katago_available
 
     async with _connection(db) as conn:
         loaded = await _load(conn, game_id)
@@ -870,7 +870,13 @@ async def situation(db: str, game_id: int) -> dict:
         if str(move["coord"]).strip().upper() != "RESIGN"
     ]
     try:
-        estimate = await engine().evaluate(size=size, komi=komi, moves=played)
+        extra_params, _timeout_sec = _katago_options(game)
+        estimate = await engine_for(extra_params).evaluate(
+            size=size,
+            komi=komi,
+            moves=played,
+            settings=extra_params,
+        )
     except KataGoError as exc:
         payload["note"] = f"KataGo 估计失败：{exc}。只按当前盘面数子，没有判断死活"
         return payload
@@ -940,6 +946,7 @@ def _prompt_messages(game, moves: list[dict], attempts: list[dict], ply: int) ->
             attempt.get("raw_content") or "",
             attempt.get("error_detail") or "",
             truncated,
+            attempt.get("error_type"),
         )
     return messages
 
@@ -1337,9 +1344,23 @@ def _is_katago(game) -> bool:
     return str(snapshot.get("provider", "")).lower() == "katago"
 
 
+def _katago_options(game, side: str | None = None) -> tuple[dict, int]:
+    if side is not None:
+        player = _side_player(game, side)
+        snapshot = player.get("snapshot") or {}
+    else:
+        raw = game["model_config_snapshot_json"]
+        snapshot = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+    extra_params = snapshot.get("extra_params")
+    if not isinstance(extra_params, dict):
+        raw_params = snapshot.get("extra_params_json")
+        extra_params = json.loads(raw_params) if isinstance(raw_params, str) and raw_params else {}
+    return extra_params or {}, max(1, int(snapshot.get("timeout_sec") or 120))
+
+
 async def run_katago_move(db: str, game_id: int) -> AsyncIterator[dict]:
     """Ask the local KataGo process for one move and commit it."""
-    from app.katago_gtp import KataGoError, engine
+    from app.katago_gtp import KataGoError, engine_for
 
     async with _connection(db) as conn:
         loaded = await _load(conn, game_id)
@@ -1356,14 +1377,20 @@ async def run_katago_move(db: str, game_id: int) -> AsyncIterator[dict]:
     yield {"event": "attempt_start", "data": {"ply": ply, "attempt_index": 0}}
     started = time.perf_counter()
     try:
-        coord = await engine().generate_move(
-            size=int(game["board_size"]),
-            komi=float(game["komi"]),
-            moves=[(move["color"], move["coord"]) for move in active],
-            to_play=side,
+        extra_params, timeout_sec = _katago_options(game, side)
+        coord = await asyncio.wait_for(
+            engine_for(extra_params).generate_move(
+                size=int(game["board_size"]),
+                komi=float(game["komi"]),
+                moves=[(move["color"], move["coord"]) for move in active],
+                to_play=side,
+                settings=extra_params,
+            ),
+            timeout=timeout_sec,
         )
-    except KataGoError as exc:
-        raise GameError("api_error", str(exc)) from exc
+    except (KataGoError, asyncio.TimeoutError) as exc:
+        detail = "KataGo 思考超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+        raise GameError("api_error", detail) from exc
     latency_ms = int((time.perf_counter() - started) * 1000)
     await _store_thinking_since(db, game_id, None)
     state = await commit_move(

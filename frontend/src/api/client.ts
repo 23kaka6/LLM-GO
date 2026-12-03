@@ -232,6 +232,7 @@ export const api = {
         temperature?: number;
         max_tokens?: number;
         timeout_sec?: number;
+        extra_params?: Record<string, unknown> | null;
       },
     ) => request<ModelConfig>(`/endpoints/${id}/models`, jsonBody(body)),
   },

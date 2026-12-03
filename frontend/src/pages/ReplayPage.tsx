@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
 import GoBoard from "../components/GoBoard";
+import { RULE_ERROR_LABELS } from "../components/MoveLog";
 import { matchup } from "../lib/matchup";
 import { lastBoardCoord, replayStones, visiblePrefix } from "../lib/replay";
 import { resultText } from "../lib/result";
@@ -80,7 +81,11 @@ function AttemptPanel({ attempts }: { attempts: GameAttempt[] }) {
         >
           <summary className="cursor-pointer text-sm font-medium">
             第 {attempt.attempt_index + 1} 次
-            {attempt.is_valid ? " · 有效" : attempt.error_type ? ` · ${attempt.error_type}` : ""}
+            {attempt.is_valid
+              ? " · 有效"
+              : attempt.error_type
+                ? ` · ${RULE_ERROR_LABELS[attempt.error_type as keyof typeof RULE_ERROR_LABELS] ?? attempt.error_type}`
+                : ""}
             {attempt.latency_ms != null ? ` · ${attempt.latency_ms} ms` : ""}
           </summary>
           <div className="mt-3 space-y-3 text-xs">
@@ -127,8 +132,8 @@ export default function ReplayPage() {
   const [selectedPly, setSelectedPly] = useState<number | null>(null);
   const [showNumbers, setShowNumbers] = useState(false);
 
-  const line = game?.moves ?? [];
-  const pendingAttempts = game?.pending_attempts ?? [];
+  const line = useMemo(() => game?.moves ?? [], [game?.moves]);
+  const pendingAttempts = useMemo(() => game?.pending_attempts ?? [], [game?.pending_attempts]);
   const pendingPly = pendingAttempts[0]?.ply ?? null;
   const maxCursor = line.length;
 
@@ -176,6 +181,8 @@ export default function ReplayPage() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("summary, input, select, textarea, [contenteditable='true']")) return;
       if (event.key === "ArrowLeft") {
         event.preventDefault();
         setCursor((value) => Math.max(0, value - 1));
@@ -215,8 +222,8 @@ export default function ReplayPage() {
   if (error || !game) {
     return (
       <main className="mx-auto flex min-h-screen max-w-lg flex-col items-center justify-center gap-4 p-6 text-center">
-        <p className="text-red-600 dark:text-red-300">{error ?? "未找到对局"}</p>
-        <Link to="/history" className={`${btn} border-[var(--border)]`}>
+        <p role="alert" className="text-red-700">{error ?? "未找到对局"}</p>
+        <Link to="/history" className={`${btn} border-[var(--border)] bg-[var(--panel)]`}>
           返回历史
         </Link>
       </main>
@@ -224,13 +231,14 @@ export default function ReplayPage() {
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-6xl flex-col gap-6 p-6">
-      <header className="flex flex-wrap items-center justify-between gap-3">
+    <main className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 p-5 sm:p-8">
+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--border)] pb-6">
         <div>
-          <h1 className="text-2xl font-semibold text-[var(--text-h)]">
+          <p className="eyebrow">Game Review</p>
+          <h1 className="mt-2 text-3xl font-semibold text-[var(--text-h)]">
             复盘 · 对局 #{game.id}
           </h1>
-          <p className="text-sm text-gray-600 dark:text-gray-400">
+          <p className="text-sm text-[var(--text)]">
             {matchup(game)} · {game.board_size} 路 · 第 {cursor} / {maxCursor} 手
           </p>
           <p className="text-sm text-[var(--text-h)]">
@@ -241,10 +249,10 @@ export default function ReplayPage() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Link to="/history" className={`${btn} border-[var(--border)]`}>
+          <Link to="/history" className={`${btn} border-[var(--border)] bg-[var(--panel)]`}>
             历史列表
           </Link>
-          <Link to={`/play/${game.id}`} className={`${btn} border-[var(--border)]`}>
+          <Link to={`/play/${game.id}`} className={`${btn} border-[var(--border)] bg-[var(--panel)]`}>
             对弈页
           </Link>
         </div>
@@ -263,7 +271,7 @@ export default function ReplayPage() {
           <div className="flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
-              className={btn}
+              className={`${btn} border-[var(--border)] bg-[var(--panel)]`}
               disabled={cursor === 0}
               onClick={() => setCursor(0)}
             >
@@ -271,7 +279,7 @@ export default function ReplayPage() {
             </button>
             <button
               type="button"
-              className={btn}
+              className={`${btn} border-[var(--border)] bg-[var(--panel)]`}
               disabled={cursor === 0}
               onClick={() => setCursor((value) => Math.max(0, value - 1))}
             >
@@ -279,7 +287,7 @@ export default function ReplayPage() {
             </button>
             <button
               type="button"
-              className={btn}
+              className={`${btn} border-[var(--border)] bg-[var(--panel)]`}
               disabled={cursor >= maxCursor}
               onClick={() => setCursor((value) => Math.min(maxCursor, value + 1))}
             >
@@ -287,7 +295,7 @@ export default function ReplayPage() {
             </button>
             <button
               type="button"
-              className={btn}
+              className={`${btn} border-[var(--border)] bg-[var(--panel)]`}
               disabled={cursor >= maxCursor}
               onClick={() => setCursor(maxCursor)}
             >
@@ -296,6 +304,7 @@ export default function ReplayPage() {
             <button
               type="button"
               className={`${btn} border-[var(--accent-border)] bg-[var(--accent-bg)]`}
+              aria-pressed={showNumbers}
               onClick={() => setShowNumbers((value) => !value)}
             >
               {showNumbers ? "隐藏手数" : "显示手数"}
@@ -305,7 +314,7 @@ export default function ReplayPage() {
         </section>
 
         <aside className="flex flex-col gap-4">
-          <section className="rounded-xl border border-[var(--border)] p-3">
+          <section className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
             <h2 className="text-sm font-semibold text-[var(--text-h)]">着法列表</h2>
             <ol className="mt-2 max-h-64 space-y-1 overflow-y-auto text-sm">
               {line.map((move) => {
@@ -347,7 +356,7 @@ export default function ReplayPage() {
           </section>
 
           {selectedMove?.actor === "llm" ? (
-            <section className="rounded-xl border border-[var(--border)] p-3">
+            <section className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
               <h2 className="text-sm font-semibold text-[var(--text-h)]">
                 模型第 {selectedMove.ply} 手
               </h2>
@@ -355,7 +364,7 @@ export default function ReplayPage() {
             </section>
           ) : pendingPly != null &&
             (selectedPly === pendingPly || (selectedPly == null && cursor >= maxCursor)) ? (
-            <section className="rounded-xl border border-[var(--border)] p-3">
+            <section className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
               <h2 className="text-sm font-semibold text-[var(--text-h)]">
                 第 {pendingPly} 手尚未落子
                 {game.termination === "forfeit_illegal" ? " · 模型违规判负" : ""}
@@ -365,7 +374,7 @@ export default function ReplayPage() {
               </div>
             </section>
           ) : selectedMove ? (
-            <section className="rounded-xl border border-[var(--border)] p-3 text-sm text-gray-600 dark:text-gray-400">
+            <section className="rounded-xl border border-[var(--border)] p-3 text-sm text-[var(--text)]">
               该手为人类落子，无模型尝试记录。
             </section>
           ) : (

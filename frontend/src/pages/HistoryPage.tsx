@@ -99,18 +99,19 @@ export default function HistoryPage() {
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-6xl flex-col gap-6 p-6">
-      <header className="flex flex-wrap items-center justify-between gap-3">
+    <main className="mx-auto flex min-h-screen w-full max-w-7xl flex-col gap-6 p-5 sm:p-8">
+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--border)] pb-6">
         <div>
-          <h1 className="text-2xl font-semibold text-[var(--text-h)]">对局历史</h1>
-          <p className="text-sm opacity-75">共 {total} 局</p>
+          <p className="eyebrow">Game Archive</p>
+          <h1 className="mt-2 text-3xl font-semibold text-[var(--text-h)]">对局历史</h1>
+          <p className="mt-1 text-sm opacity-75">共 {total} 局 · 每一手都有据可查</p>
         </div>
-        <Link to="/" className={`${btn} border-[var(--border)] text-[var(--text-h)]`}>
+        <Link to="/" className={`${btn} border-[var(--border)] bg-[var(--panel)] text-[var(--text-h)] hover:border-[var(--accent-border)]`}>
           返回首页
         </Link>
       </header>
 
-      <section className="grid gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4 sm:grid-cols-2 lg:grid-cols-3">
+      <section className="grid gap-4 rounded-xl border border-[var(--border)] bg-[var(--panel)] p-5 sm:grid-cols-2 lg:grid-cols-3">
         <label className="flex flex-col gap-1 text-sm">
           <span>模型</span>
           <select
@@ -191,14 +192,14 @@ export default function HistoryPage() {
       </section>
 
       {error ? (
-        <p className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
+        <p role="alert" className="rounded-lg border border-red-300/60 bg-red-500/10 px-4 py-3 text-sm text-red-800">
           {error}
         </p>
       ) : null}
 
-      <div className="overflow-x-auto rounded-xl border border-[var(--border)]">
-        <table className="min-w-full text-left text-sm">
-          <thead className="border-b border-[var(--border)] bg-[var(--accent-bg)]/40">
+      <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--panel)]">
+        <table className="data-table min-w-full text-left text-sm">
+          <thead className="border-b border-[var(--border)] bg-[var(--accent-bg)]/60 text-xs uppercase tracking-wider text-[var(--text)]">
             <tr>
               <th className="px-3 py-2 font-medium">编号</th>
               <th className="px-3 py-2 font-medium">双方</th>
@@ -265,7 +266,7 @@ export default function HistoryPage() {
                       </a>
                       <button
                         type="button"
-                        className={`${btn} border-red-300/70 text-red-700 dark:text-red-300`}
+                        className={`${btn} border-red-300/60 text-red-700 hover:bg-red-500/10`}
                         onClick={() => void removeGame(game)}
                       >
                         删除
@@ -282,7 +283,7 @@ export default function HistoryPage() {
       <div className="flex items-center justify-between gap-3 text-sm">
         <button
           type="button"
-          className={btn}
+          className={`${btn} border-[var(--border)] bg-[var(--panel)] disabled:cursor-not-allowed`}
           disabled={offset === 0 || loading}
           onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}
         >
@@ -293,7 +294,7 @@ export default function HistoryPage() {
         </span>
         <button
           type="button"
-          className={btn}
+          className={`${btn} border-[var(--border)] bg-[var(--panel)] disabled:cursor-not-allowed`}
           disabled={offset + PAGE_SIZE >= total || loading}
           onClick={() => setOffset((value) => value + PAGE_SIZE)}
         >

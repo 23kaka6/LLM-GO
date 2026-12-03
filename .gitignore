@@ -19,6 +19,7 @@ third_party/katago/packages/*.zip
 # 本地测试代码与临时产物（不入库）
 backend/tests/
 backend/data/
+backend/harness-data/
 .pytest_cache/
 *.log
 frontend/src/**/*.test.ts

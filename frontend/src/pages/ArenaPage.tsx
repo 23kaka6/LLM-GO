@@ -113,7 +113,7 @@ function GameSwitcher({ currentId }: { currentId: number }) {
       </button>
       {open && panel ? (
         <div
-          className="fixed z-30 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg)] shadow-[var(--shadow)]"
+          className="fixed z-30 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)] shadow-[var(--shadow)]"
           style={{ top: panel.top, left: panel.left, width: panel.width }}
         >
           {loading ? <p className="px-3 py-3 text-sm opacity-70">加载对局…</p> : null}
@@ -251,12 +251,24 @@ function situationMarks(view: Situation | null, stones: GameState["stones"]) {
   const colors = new Map(stones.map((stone) => [stone.coord.toUpperCase(), stone.color]));
   for (const [coord, black] of Object.entries(view.ownership)) {
     const stone = colors.get(coord.toUpperCase());
-    if (stone === "B" && black < LOST) dead.push(coord);
-    else if (stone === "W" && -black < LOST) dead.push(coord);
+    if (stone === "B" && black < LOST) dead.push(coord.toUpperCase());
+    else if (stone === "W" && -black < LOST) dead.push(coord.toUpperCase());
     else if (!stone && black > OWNED) territory[coord] = "territory_b";
     else if (!stone && black < -OWNED) territory[coord] = "territory_w";
   }
   return { territory, dead };
+}
+
+function scoreBreakdown(preview: ScorePreview) {
+  const counts = { blackStones: 0, blackTerritory: 0, whiteStones: 0, whiteTerritory: 0, dame: 0 };
+  for (const kind of Object.values(preview.points)) {
+    if (kind === "live_b") counts.blackStones += 1;
+    else if (kind === "territory_b") counts.blackTerritory += 1;
+    else if (kind === "live_w") counts.whiteStones += 1;
+    else if (kind === "territory_w") counts.whiteTerritory += 1;
+    else if (kind === "dame") counts.dame += 1;
+  }
+  return counts;
 }
 
 function SituationPanel({
@@ -278,7 +290,7 @@ function SituationPanel({
           </span>
         ) : null}
       </h2>
-      {error ? <p className="text-red-700 dark:text-red-300">局势分析失败：{error}</p> : null}
+      {error ? <p className="text-red-700">局势分析失败：{error}</p> : null}
       {!error && !view ? <p className="opacity-80">正在分析当前局势…</p> : null}
       {view ? (
         <>
@@ -290,7 +302,7 @@ function SituationPanel({
           ) : null}
           <p className="text-xs opacity-80">
             {view.source === "katago"
-              ? `KataGo 直接估计（未搜索），圆点为预计归属，红叉为可能被吃的棋子。现有数子：黑 ${view.black_area} / 白 ${view.white_area}（含贴目）`
+              ? `KataGo 原始网络形势估计（含后续变化，不等于当前数子）：黑 ${view.black_area} / 白 ${view.white_area}（含贴目）。圆点为预计归属，红叉为可能被吃的棋子。`
               : `${view.note ?? "只按当前盘面数子"}：黑 ${view.black_area} / 白 ${view.white_area}（含贴目）`}
           </p>
         </>
@@ -372,6 +384,7 @@ export default function ArenaPage() {
   const [dead, setDead] = useState<string[]>([]);
   const [territory, setTerritory] = useState<Record<string, TerritoryKind>>({});
   const [preview, setPreview] = useState<ScorePreview | null>(null);
+  const [scoreHint, setScoreHint] = useState<string | null>(null);
   const [showNumbers, setShowNumbers] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const situationSeq = useRef(0);
@@ -408,6 +421,7 @@ export default function ArenaPage() {
         if (fresh.status === "scoring") {
           setDead([]);
           setTerritory({});
+          setScoreHint(null);
           void loadPreview(fresh.id, fresh.dead_stones ?? []);
         }
       };
@@ -538,6 +552,7 @@ export default function ArenaPage() {
         const pendingApi = [...loaded.pending_attempts].reverse().find((attempt) => attempt.error_type === "api_error");
         if (pendingApi) setApiError(pendingApi.error_detail || "模型请求失败");
         if (loaded.status === "scoring") {
+          setScoreHint(null);
           await loadPreview(loaded.id, loaded.dead_stones ?? []);
         } else {
           setDead(loaded.dead_stones ?? []);
@@ -570,6 +585,7 @@ export default function ArenaPage() {
       if (next.status === "scoring") {
         setDead([]);
         setTerritory({});
+        setScoreHint(null);
         await loadPreview(next.id, []);
         return;
       }
@@ -621,6 +637,7 @@ export default function ArenaPage() {
       setGame(next);
       setLiveFailures([]);
       setDead([]);
+      setScoreHint(null);
       await loadPreview(next.id, []);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "无法进入算目");
@@ -632,7 +649,32 @@ export default function ArenaPage() {
   const onResetDead = () => {
     if (!game || game.status !== "scoring" || busy) return;
     setDead([]);
+    setScoreHint(null);
     void loadPreview(game.id, []);
+  };
+
+  const onApplyKataGoDead = async () => {
+    if (!game || game.status !== "scoring" || busy) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const view = await api.games.situation(game.id);
+      const suggested = situationMarks(view, game.stones).dead;
+      if (suggested.length === 0) {
+        setScoreHint("KataGo 没有给出明确的死子建议；请人工确认死活。");
+        return;
+      }
+      const next = [...new Set([...dead, ...suggested])];
+      const added = next.length - dead.length;
+      setScoreHint(
+        `KataGo 建议 ${suggested.length} 颗死子，本次新增 ${added} 颗；已加入待确认标记，请人工核对后再结算。`,
+      );
+      await loadPreview(game.id, next);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "KataGo 死活分析失败");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const onConfirm = async () => {
@@ -660,6 +702,7 @@ export default function ArenaPage() {
       setDead([]);
       setTerritory({});
       setPreview(null);
+      setScoreHint(null);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "无法继续对弈");
     } finally {
@@ -730,10 +773,12 @@ export default function ArenaPage() {
     game?.status === "playing" &&
     !busy &&
     ((game.moves.length ?? 0) > 0 || pending.length > 0 || Boolean(apiError));
+  const counts = preview ? scoreBreakdown(preview) : null;
+  const enteredByPasses = game?.moves.slice(-2).every((move) => move.coord.toUpperCase() === "PASS") ?? false;
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col gap-3 overflow-hidden p-4 text-left md:p-5">
-      <header className="flex shrink-0 flex-wrap items-start justify-between gap-3">
+      <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] pb-3">
         <div>
           <h2 className="!mb-1 text-xl">对弈</h2>
           {game ? (
@@ -762,7 +807,7 @@ export default function ArenaPage() {
       {apiError ? (
         <div
           role="alert"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-red-300/60 bg-red-500/10 px-3 py-2 text-sm text-red-800 dark:text-red-200"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-red-300/60 bg-red-500/10 px-3 py-2 text-sm text-red-800"
         >
           <p>模型请求失败：{apiError}</p>
           <button
@@ -777,12 +822,12 @@ export default function ArenaPage() {
       ) : null}
 
       {actionError ? (
-        <p className="rounded-lg border border-red-300/50 bg-red-500/10 px-3 py-2 text-sm text-red-800 dark:text-red-200">
+        <p className="rounded-lg border border-red-300/50 bg-red-500/10 px-3 py-2 text-sm text-red-800">
           {actionError}
         </p>
       ) : null}
       {error && !game ? (
-        <p className="rounded-lg border border-red-300/50 bg-red-500/10 px-3 py-2 text-sm text-red-800 dark:text-red-200">
+        <p className="rounded-lg border border-red-300/50 bg-red-500/10 px-3 py-2 text-sm text-red-800">
           {error}
         </p>
       ) : null}
@@ -829,7 +874,7 @@ export default function ArenaPage() {
                 </p>
               )}
             </div>
-            {game.status === "scoring" && preview ? (
+            {game.status === "scoring" && preview && counts ? (
               <div className="flex shrink-0 flex-col gap-1 rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-sm">
                 <p className="font-medium text-[var(--text-h)]">
                   中国规则算目预览：黑 {preview.black} 目 · 白 {preview.white} 目（含贴目 {game.komi}） ·{" "}
@@ -837,6 +882,17 @@ export default function ArenaPage() {
                     ? "和棋"
                     : `${sideLabel(preview.winner)} ${marginText(preview.black, preview.white)}`}
                 </p>
+                <p className="text-xs opacity-80">
+                  黑：{counts.blackStones} 子 + {counts.blackTerritory} 空 = {preview.black}；白：
+                  {counts.whiteStones} 子 + {counts.whiteTerritory} 空 + {game.komi} 贴目 = {preview.white}。
+                  双方共有空点 {counts.dame} 个，不计入任何一方。
+                </p>
+                {!enteredByPasses ? (
+                  <p className="text-xs text-amber-900">
+                    本局未经双方连续停一手，由手动算目进入；请先确认死子，未标记的棋子都会按活子计分。
+                  </p>
+                ) : null}
+                {scoreHint ? <p className="text-xs text-amber-900">{scoreHint}</p> : null}
                 <p className="text-xs opacity-80">
                   点击棋盘上的棋子可标记或取消整块死子（当前已标死子 {dead.length} 颗），确认无误后点击「确认结算」结束对局。
                 </p>
@@ -864,11 +920,11 @@ export default function ArenaPage() {
                     disabled={busy}
                     onClick={() => void onEnterScoring()}
                   >
-                    结束对局算目
+                    手动结束并算目
                   </button>
                   <button
                     type="button"
-                    className={`${btn} border-red-300/70 text-red-700 dark:text-red-300`}
+                    className={`${btn} border-red-300/70 text-red-700`}
                     disabled={busy}
                     onClick={() => void onResign()}
                   >
@@ -878,6 +934,14 @@ export default function ArenaPage() {
               ) : null}
               {game.status === "scoring" ? (
                 <>
+                  <button
+                    type="button"
+                    className={`${btn} border-sky-400/70 text-sky-800`}
+                    disabled={busy}
+                    onClick={() => void onApplyKataGoDead()}
+                  >
+                    应用 KataGo 死子建议
+                  </button>
                   <button
                     type="button"
                     className={`${btn} border-[var(--accent-border)] bg-[var(--accent)] text-white`}
@@ -912,7 +976,7 @@ export default function ArenaPage() {
             </div>
           </section>
 
-          <aside className="flex h-full min-h-0 flex-col gap-4 overflow-hidden rounded-xl border border-[var(--border)] p-4">
+          <aside className="flex h-full min-h-0 flex-col gap-4 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
             <section className="flex shrink-0 flex-col gap-3">
               <h2 className="!mb-0 text-base">本局统计</h2>
               <p className="text-sm">

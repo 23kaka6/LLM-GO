@@ -5,12 +5,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from app.config import DEFAULT_DATABASE, database_target
 from app.database import init_db
 from app.game_service import GameError
 from app.llm_client import chat_allowing_direct
 from go_engine.board import IllegalMove
 
-DEFAULT_DATABASE = Path(__file__).resolve().parents[1] / "data" / "llmgo.db"
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 CORS_ORIGINS = [
     "http://127.0.0.1:5173",
@@ -19,8 +19,9 @@ CORS_ORIGINS = [
 
 
 async def get_db() -> str:
-    DEFAULT_DATABASE.parent.mkdir(parents=True, exist_ok=True)
-    path = str(DEFAULT_DATABASE)
+    path = database_target()
+    if path != "mysql":
+        DEFAULT_DATABASE.parent.mkdir(parents=True, exist_ok=True)
     await init_db(path)
     from app.katago_gtp import ensure_katago_opponent
 

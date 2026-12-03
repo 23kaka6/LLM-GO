@@ -23,7 +23,9 @@ _SYSTEM_PROMPT = (
     "3. 全局行棋常识：布局与中盘优先金角银边草肚皮（三三/星位/小目、挂角、守角、拆边与中腹要点）；严禁脱离主战场在一路/二路边缘（如 A3、A4、A5）无意义堆子或消极避战；终局无价值点再输出 MOVE: PASS。\n"
     "【思考与输出要求】\n"
     "- 系统已提供精确活子坐标、气数情报与局部放大图，请直接利用这些信息决策，不要在思考中逐格清点整盘空点，保持推理简明聚焦，避免耗尽 token。\n"
-    "- 先做 1~2 句简短分析，并必须在最后一行严格输出 MOVE: <坐标|PASS|RESIGN>（不要只输出裸坐标）。"
+    "- 先做 1~2 句简短分析，并必须在最后一行严格输出 MOVE: <坐标|PASS|RESIGN>（不要只输出裸坐标）。\n"
+    "- 落子前自检：目标点必须为空；提子后己方棋块必须仍有气；不得重现历史盘面；坐标不得使用列 I。宁可早输出最终着法，也不要省略 MOVE: 标记；非法落子会被直接判负。\n"
+    "- 若推理过长，立即停止展开并输出最终着法；不要输出多个 MOVE: 标记。"
 )
 
 
@@ -135,6 +137,7 @@ def append_correction(
     assistant_text: str,
     error_detail: str,
     truncated: bool,
+    error_type: str | None = None,
 ) -> list[dict]:
     lines = [
         "上一手不合法。",
@@ -146,6 +149,26 @@ def append_correction(
         lines.append(
             "输出因达到 max_tokens 截断。请缩短推理（不要逐格清点棋盘点），仍选择有棋理价值的要点（优先局部战斗或全局大场，切勿为求稳乱下在一二路边缘），并尽快输出 MOVE:。"
         )
+    guidance = {
+        "format_error": "只保留一个最终 MOVE: 标记，坐标使用跳过 I 的 GTP 列字母。",
+        "out_of_bounds": "重新核对棋盘尺寸与 GTP 坐标范围，列字母必须跳过 I。",
+        "occupied": "该点已有棋子，禁止覆盖；请选择空点。",
+        "suicide": "模拟提子后检查己方整块棋的气；无气时必须换点。",
+        "ko_violation": "当前着法会重现历史盘面，属于全局同形禁着；请选择其他着法。",
+    }
+    if error_type is None:
+        if "超出" in error_detail or "不存在的列" in error_detail:
+            error_type = "out_of_bounds"
+        elif "没有可解析" in error_detail or "不是合法坐标" in error_detail:
+            error_type = "format_error"
+        elif "已有棋子" in error_detail:
+            error_type = "occupied"
+        elif "自杀" in error_detail or "无气" in error_detail:
+            error_type = "suicide"
+        elif "同形" in error_detail or "打劫" in error_detail:
+            error_type = "ko_violation"
+    if error_type in guidance:
+        lines.append(guidance[error_type])
     return [
         *[dict(message) for message in messages],
         {"role": "assistant", "content": assistant_text},

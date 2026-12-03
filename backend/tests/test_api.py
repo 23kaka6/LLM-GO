@@ -316,8 +316,10 @@ class HangingLLM:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.cancelled = asyncio.Event()
+        self.calls: list[dict] = []
 
     async def chat(self, **kwargs) -> LLMResult:
+        self.calls.append(kwargs)
         self.started.set()
         try:
             await self.release.wait()
@@ -327,7 +329,7 @@ class HangingLLM:
         return reply("MOVE: E5")
 
 
-async def test_disconnect_during_model_call_does_not_commit_move(tmp_path):
+async def test_disconnect_during_model_call_keeps_thinking_and_then_commits(tmp_path):
     db = str(tmp_path / "api.db")
     await init_db(db)
     llm = HangingLLM()
@@ -386,23 +388,25 @@ async def test_disconnect_during_model_call_does_not_commit_move(tmp_path):
         async def send(message):
             return None
 
-        async def drive():
-            await app(scope, receive, send)
-
-        task = asyncio.create_task(drive())
+        task = asyncio.create_task(app(scope, receive, send))
         await asyncio.wait_for(llm.started.wait(), timeout=2)
         client_gone.set()
-        try:
-            await asyncio.wait_for(llm.cancelled.wait(), timeout=0.5)
-        except TimeoutError:
-            llm.release.set()
-        else:
-            llm.release.set()
         await asyncio.wait_for(task, timeout=2)
-
-        state = await get_game(db, gid)
-        assert state["moves"] == []
-        assert llm.cancelled.is_set()
+        assert not llm.cancelled.is_set()
+        mid = await get_game(db, gid)
+        assert mid["moves"] == []
+        assert mid["thinking_since"]
+        llm.release.set()
+        for _ in range(50):
+            state = await get_game(db, gid)
+            if state["moves"]:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("后台思考没有落下")
+        assert [move["coord"] for move in state["moves"]] == ["E5"]
+        assert state["thinking_since"] is None
+        assert len(llm.calls) == 1
     finally:
         app.dependency_overrides.clear()
 

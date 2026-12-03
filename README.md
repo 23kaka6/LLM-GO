@@ -1,8 +1,8 @@
-# LLM Go Arena（棋坪）
+# LLM Go Arena
 
 本地网页应用：与中国规则围棋对弈，对手可以是 OpenAI 兼容的大模型，也可以是本机部署的 **KataGo Intel NPU 版**。同时记录模型每一步的守规情况、纠错重试过程，并提供多模型横向对比看板。
 
-API 密钥只保存在本地 SQLite 数据库 `backend/data/llmgo.db`（接口配置、模型配置与对局快照）。接口只返回掩码，前端不保存密钥。
+API 密钥只保存在本地数据库（默认 SQLite `backend/data/llmgo.db`，也可切换 MySQL）中，包括接口配置、模型配置与对局快照。接口只返回掩码，前端不保存密钥。
 
 > 为控制仓库体积，KataGo 引擎、神经网络权重和预编译发布包不纳入版本库；克隆后请按「部署 KataGo Intel NPU 版」把它们放到 `third_party/katago/`。
 
@@ -32,9 +32,10 @@ API 密钥只保存在本地 SQLite 数据库 `backend/data/llmgo.db`（接口�
 ## 技术栈与项目结构
 
 - 前端：React 19 + TypeScript + Vite 8 + Tailwind CSS 3 + React Router + Recharts
-- 后端：Python 3.12+ + FastAPI + uvicorn + httpx + aiosqlite + Pydantic v2
+- 后端：Python 3.12+ + FastAPI + uvicorn + httpx + aiosqlite / aiomysql + Pydantic v2
 - 规则引擎：纯 Python `backend/go_engine`，不依赖 Web 框架或数据库，便于后续 RL 训练脚本直接复用
-- 数据存储：SQLite `backend/data/llmgo.db`（本地文件，不入库）
+- 数据存储：默认 SQLite `backend/data/llmgo.db`；设置 `DB_BACKEND=mysql` 时使用 MySQL 8（本地文件与运行时数据均不入库）
+- 评测：pytest + OpenAI 兼容接口，支持真实错误回归集与提示词优化 Agent
 - 围棋引擎：KataGo ONNX Runtime + OpenVINO（Intel NPU），位于 `third_party/katago/`
 
 ```text
@@ -47,10 +48,13 @@ llmgo/
 │   │   ├── game_service.py    # 对局状态机、重试、悔棋、点目、SSE、导出
 │   │   ├── llm_client.py      # OpenAI 兼容异步客户端
 │   │   ├── katago_gtp.py      # 本地 KataGo GTP 进程与局势估计
+│   │   ├── config.py           # SQLite / MySQL 运行时配置
 │   │   ├── database.py / model_service.py / schemas.py / stats.py
 │   │   └── ...
 │   ├── go_engine/             # 中国规则、GTP 坐标、Prompt、SGF
-│   ├── tests/                 # pytest：规则、重试、API、KataGo
+│   ├── harness/               # 回归数据集、评测 Runner、提示词优化 Agent
+│   ├── tests/                 # pytest：规则、重试、API、KataGo、Harness
+│   ├── harness-data/          # 运行时回归集与优化报告（不入库）
 │   ├── data/                  # 运行时 SQLite（不入库）
 │   ├── requirements.txt
 │   └── pytest.ini
@@ -73,7 +77,7 @@ llmgo/
         └── katago_ov_cache/   # 运行时生成（不入库）
 ```
 
-调用链：`浏览器 → Vite /api 代理 → FastAPI 路由 → game_service（状态机/重试/统计）→ go_engine（规则/Prompt/SGF）+ SQLite`，模型落子走 `llm_client`（OpenAI 兼容接口）或 `katago_gtp`（本地 GTP/NPU）。生产构建时后端直接托管 `frontend/dist`。
+调用链：`浏览器 → Vite /api 代理 → FastAPI 路由 → game_service（状态机/重试/统计）→ go_engine（规则/Prompt/SGF）+ SQLite/MySQL`，模型落子走 `llm_client`（OpenAI 兼容接口）或 `katago_gtp`（本地 GTP/NPU）。生产构建时后端直接托管 `frontend/dist`。
 
 ## 快速开始
 
@@ -83,9 +87,24 @@ llmgo/
 - Node.js 20.19+
 - 仅使用 KataGo NPU 对手时：Windows 11 x64 + 带 NPU 的 Intel Core Ultra 平台 + Intel NPU 驱动（见下文）
 
+### 数据库配置
+
+默认使用 SQLite，无需额外配置。需要 MySQL 8 时，在启动后端前设置环境变量：
+
+```powershell
+$env:DB_BACKEND = "mysql"
+$env:MYSQL_HOST = "127.0.0.1"
+$env:MYSQL_PORT = "3306"
+$env:MYSQL_USER = "root"
+$env:MYSQL_PASSWORD = "<在本机环境中填写>"
+$env:MYSQL_DATABASE = "llmgo"
+```
+
+后端会按需创建数据库与表，现有对局数据不会自动从 SQLite 迁移。密码只从环境变量读取，不要写入源码、`.env.example` 或版本库。完整变量示例见 `backend/.env.example`；测试默认继续使用隔离的 SQLite 数据库。
+
 ### 开发模式启动
 
-先启动后端，再启动前端。
+先启动后端，再启动前端。若后端不使用 8000 端口，可在前端启动前设置 `API_PROXY_TARGET`，例如 `$env:API_PROXY_TARGET = "http://127.0.0.1:8001"`。
 
 终端 1 — 后端：
 
@@ -121,7 +140,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ### 使用流程
 
-1. **配置模型**：进入「模型」。若 `third_party/katago/` 及其中 `models/` 的权重齐全，启动后端时会自动创建名为 `KataGo NPU` 的接口与模型。接入其他模型时，先「新建接口」（供应商、Base URL、密钥），再在该接口下添加模型（模型 ID、temperature、max_tokens、超时）。编辑时密钥留空表示不修改。
+1. **配置模型**：进入「模型配置」。若 `third_party/katago/` 及其中 `models/` 的权重齐全，启动后端时会自动创建名为 `KataGo NPU` 的接口与模型。KataGo 使用专属配置区，可设置推理设备、搜索着数、思考时限、搜索线程和请求超时。接入其他模型时，先「新建接口」（供应商、Base URL、密钥），再在该接口下添加模型；LLM 数值参数会直接标注 `temperature`、`max_tokens`、`timeout_sec` 及范围说明。编辑时密钥留空表示不修改。
 2. **新开局**：首页点击「新开局」，选择路数、贴目、提示模式（棋盘与历史 / 仅历史）以及黑白双方的人类或模型。开局后本局锁定所选模型。
 3. **对弈**：点击棋盘交叉点落子；可停一手、悔棋、认输、查看局势。双方连续停一手后进入点目阶段，点击棋子切换整块死活，确认后结算；也可选择「继续对弈」。
 4. **复盘与分析**：「历史」页筛选对局并导出 SGF / JSONL；「复盘」页逐手查看当时的 Prompt、思考过程与失败重试；「看板」页按路数、提示模式、是否含悔棋局、是否仅完赛对局筛选，查看各模型对比指标。
@@ -185,7 +204,8 @@ katago.exe gtp
   -override-config "onnxProvider=openvino,onnxOpenVINODeviceType=NPU,onnxOpenVINOCacheDir=katago_ov_cache,logSearchInfo=false"
 ```
 
-- 每步限制 `maxVisits 100`、`maxTime 15`，规则使用中国规则；「查看局势」通过 `kata-raw-nn` 获取胜率、目差和归属图。
+- 默认每步限制 `maxVisits 100`、`maxTime 15`、`numSearchThreads 1`，规则使用中国规则；「查看局势」通过 `kata-raw-nn` 获取胜率、目差和归属图。
+- 「模型配置」中的 KataGo 专属参数保存在模型 `extra_params`，创建对局时随快照锁定：`device`（NPU/GPU/CPU）、`max_visits`、`max_time`、`num_search_threads`、`timeout_sec`。切换设备会使用对应的常驻 GTP 进程；修改参数只影响新对局。
 - 启动后端时会自动创建名为 `KataGo NPU` 的模型配置；在「新开局」中把它选为黑方或白方即可对弈。
 - 如果修改了引擎或权重的文件名/位置，需要同步修改 `backend/app/katago_gtp.py` 顶部的路径常量。
 
@@ -216,9 +236,35 @@ onnxProvider=cpu
 - [Intel NPU 驱动下载页](https://www.intel.com/content/www/us/en/download/794734/intel-npu-driver-windows.html)
 - [KataGo 网络权重下载站](https://katagotraining.org/) / [KataGo Releases](https://github.com/lightvector/KataGo/releases)
 
+## 围棋回归 Harness 与提示词优化 Agent
+
+Harness 直接使用项目已有的 pytest、OpenAI 兼容客户端和真实对局记录，不引入新的在线服务。
+
+1. **提取回归集**：从未悔棋的规则错误着法重建落子前棋盘，保存原始 Prompt、错误类型，以及后续纠错或实际落子作为参考。
+2. **运行评测**：调用配置的模型，使用真实规则引擎判断合法性，统计首次合法率、参考着法命中率、五类规则错误、API 错误率、延迟分位数和 Token 用量。
+3. **优化提示词**：Agent 根据错误聚类与基线指标生成候选，在训练集排序、验证集复核；结果写入 `harness-data/optimization/`，不会自动修改线上 Prompt。
+
+在 `backend/` 目录执行：
+
+```powershell
+# 从当前数据库提取真实错误案例
+python -m harness.cli build --output harness-data/regression.jsonl --limit 500
+
+# 配置被测 OpenAI 兼容服务；这些调用会消耗 API 额度
+$env:HARNESS_BASE_URL = "http://127.0.0.1:8000/v1"
+$env:HARNESS_MODEL = "<model-id>"
+$env:HARNESS_API_KEY = "<api-key>"
+python -m harness.cli run --dataset harness-data/regression.jsonl --output harness-data/baseline.json
+
+# 可选：运行提示词优化 Agent，默认 2 轮
+python -m harness.agent --dataset harness-data/regression.jsonl --output harness-data/optimization
+```
+
+`pytest -m live` 属于显式启用的真实模型测试，只有设置 `HARNESS_LIVE=1` 才会运行。优化报告中的 `auto_applied` 始终为 `false`；确认候选效果后，再人工把 `best-prompt.json` 的 `system_prompt` 合入 `backend/go_engine/prompting.py`。
+
 ## 数据与隐私
 
-- 密钥、接口配置、模型配置、对局与每步尝试均存放在本地 `backend/data/llmgo.db`；请勿把该文件提交到公开仓库。
+- 密钥、接口配置、模型配置、对局与每步尝试存放在本地 SQLite 或所配置的 MySQL 数据库中；数据库文件与 Harness 运行产物均不入库。
 - `GET /api/models` 等接口只返回脱敏密钥；前端只拿到掩码，不接触原文密钥。
 - `api_error`（超时、限流、认证失败等）单独记录，不计入守规犯规，也不消耗 3 次重试额度。
 
